@@ -3,12 +3,14 @@ from PySide6.QtCore import QThread
 
 from locals import *
 from openpyxl import Workbook
-from openpyxl.styles import Font,Alignment,Border,Side
+from openpyxl.styles import Font,Alignment,Border,Side,PatternFill
 from core.cses_core import export_cses_all, export_cses_all_v1
 import os,time
 
 black_side = Side(border_style="thin", color="000000")
 border = Border(left=black_side, right=black_side, top=black_side, bottom=black_side)
+# 与基准方案有差异的单元格用黄色填充
+diff_fill = PatternFill(fill_type="solid", start_color="FFFF00", end_color="FFFF00")
 
 center_align=Alignment(wrap_text=True,horizontal="center",vertical="center")
 title_font=Font(cfg.text_font.value,cfg.text_size.value+6)
@@ -59,7 +61,61 @@ def column_letter(index):
         index //= 26
     return result
 
-def save_grades_timetable(filename:str,ext:str):
+class Baseline:
+    """导出时的对比基准：以保存的方案为准，找出当前课表中发生变化的单元格
+
+    plan 是方案文件的课表结构：{班级: {"星期一上午第1节": ["学科", ...]}}
+    """
+
+    def __init__(self,plan:dict):
+        self.plan:dict[str,dict[str,list[str]]]=plan
+        self._teacher_timetables:dict[str,dict]|None=None
+
+    def class_changed(self,class_name:str,time:Time,subjects:list|None)->bool:
+        """当前班级在 time 的课程是否与基准方案不同"""
+        current=[subject.name for subject in subjects or []]
+        return self.plan.get(class_name,{}).get(str(time),[])!=current
+
+    @property
+    def teacher_timetables(self)->dict[str,dict]:
+        """按基准方案还原每位老师的课表（时间 -> [(班级,学科), ...]）"""
+        if self._teacher_timetables is None:
+            self._teacher_timetables=self._build_teacher_timetables()
+        return self._teacher_timetables
+
+    def _build_teacher_timetables(self)->dict[str,dict]:
+        timetables={}
+        for class_name,timetable in self.plan.items():
+            clas=lesson_info.classes.get(class_name)
+            if clas is None:
+                continue
+            for time_str,subject_names in timetable.items():
+                if not subject_names:
+                    continue
+                time=Time(string=time_str)
+                if not time.all:  # 方案里直接记录了单/双周
+                    slots=[(time,subject_names[0])]
+                elif len(subject_names)==1:
+                    slots=[(time.all_week,subject_names[0])]
+                else:
+                    slots=[(time.sin_week,subject_names[0]),(time.dou_week,subject_names[1])]
+                for slot,subject_name in slots:
+                    subject=lesson_info.subjects.get(subject_name)
+                    if subject is None:
+                        continue
+                    for teacher in clas.get_teachers(subject):
+                        timetables.setdefault(teacher.name,{}).setdefault(slot,[]).append((clas,subject))
+        # 与 Teacher.add_lesson 保持一致：同一格里多个班级按班级顺序排列
+        for timetable in timetables.values():
+            for lessons in timetable.values():
+                lessons.sort(key=lambda lesson: lesson_info.class_lst.index(lesson[0]))
+        return timetables
+
+    def teacher_dataframe(self,teacher_name:str):
+        """该老师在基准方案下的课表数据帧（格式与当前课表一致，便于逐格比较）"""
+        return teacher_timetable_dataframe(self.teacher_timetables.get(teacher_name,{}))
+
+def save_grades_timetable(filename:str,ext:str,baseline:Baseline|None=None):
     wb=Workbook()
     wb.remove(wb.active)
     for grade in grades:
@@ -95,8 +151,11 @@ def save_grades_timetable(filename:str,ext:str):
                     row=start_row+2+lesson
                     time=Time(day,lesson)
                     subject_name=timetable.loc[time.to_str(False,True),time.to_str(True,False)]
-                    ws.cell(row,col).value=subject_name
-                    ws.cell(row,col).border=border
+                    cell=ws.cell(row,col)
+                    cell.value=subject_name
+                    cell.border=border
+                    if baseline and baseline.class_changed(class_name,time,lesson_info.classes[class_name].get_lessons(time)):
+                        cell.fill=diff_fill
 
             activity_row=0
             for activity in list(activities.keys())+last_activities:
@@ -131,7 +190,7 @@ def save_grades_timetable(filename:str,ext:str):
     wb.save(filename+"-各班课表（年级）"+ext)
     logging.info("导出 各班课表（年级） 成功")
 
-def save_total_grades_timetable(filename:str,ext:str):
+def save_total_grades_timetable(filename:str,ext:str,baseline:Baseline|None=None):
     font=Font(cfg.text_font.value,cfg.text_size.value+4)
     total_column=2+(lesson_num+activity_num)*5
     wb=Workbook()
@@ -169,7 +228,10 @@ def save_total_grades_timetable(filename:str,ext:str):
                         ws.cell(6,start_column+lesson-1).value="%02d:%02d~%02d:%02d"%(cfg.lessons_time.value[str(lesson)][0][0],cfg.lessons_time.value[str(lesson)][0][1],cfg.lessons_time.value[str(lesson)][1][0],cfg.lessons_time.value[str(lesson)][1][1])
                         time=Time(day,lesson)
                         subject_name=timetable.loc[time.to_str(False,True),time.to_str(True,False)]
-                        ws.cell(start_row+i,start_column+lesson-1).value=subject_name
+                        cell=ws.cell(start_row+i,start_column+lesson-1)
+                        cell.value=subject_name
+                        if baseline and baseline.class_changed(class_name,time,clas.get_lessons(time)):
+                            cell.fill=diff_fill
                     ws.column_dimensions[column_letter(start_column+lesson-1)].width=cfg.text_size.value+5
             start_row+=len(classes)
 
@@ -208,7 +270,7 @@ def save_total_grades_timetable(filename:str,ext:str):
     wb.save(filename+"-班级总表（横）"+ext)
     logging.info("导出 班级总表（横） 成功")
 
-def save_teachers_timetable(filename:str,ext:str):
+def save_teachers_timetable(filename:str,ext:str,baseline:Baseline|None=None):
     wb=Workbook()
     wb.remove(wb.active)
     for grade in grades:
@@ -239,14 +301,18 @@ def save_teachers_timetable(filename:str,ext:str):
                 ws.cell(start_row+2+lesson,2).value=f"{lesson}节\n%02d:%02d~%02d:%02d"%(cfg.lessons_time.value[str(lesson)][0][0],cfg.lessons_time.value[str(lesson)][0][1],cfg.lessons_time.value[str(lesson)][1][0],cfg.lessons_time.value[str(lesson)][1][1])
 
             timetable=teacher.timetable_dataframe
+            plan_timetable=baseline.teacher_dataframe(teacher_name) if baseline else None
             for day in range(1,6):
                 col=day+2
                 for lesson in range(1,lesson_num+1):
                     row=start_row+2+lesson
                     time=Time(day,lesson)
                     subject_name=timetable.loc[time.to_str(False,True),time.to_str(True,False)]
-                    ws.cell(row,col).value=subject_name
-                    ws.cell(row,col).border=border
+                    cell=ws.cell(row,col)
+                    cell.value=subject_name
+                    cell.border=border
+                    if plan_timetable is not None and subject_name!=plan_timetable.loc[time.to_str(False,True),time.to_str(True,False)]:
+                        cell.fill=diff_fill
 
             activity_row=0
             for activity in list(activities.keys())+last_activities:
@@ -281,7 +347,7 @@ def save_teachers_timetable(filename:str,ext:str):
     wb.save(filename+"-教师课表（年级）"+ext)
     logging.info("导出 教师课表（年级） 成功")
 
-def save_total_teachers_timetable(filename:str,ext:str):
+def save_total_teachers_timetable(filename:str,ext:str,baseline:Baseline|None=None):
     font=Font(cfg.text_font.value,cfg.text_size.value+4)
     total_column=1+(lesson_num+activity_num)*5
     wb=Workbook()
@@ -307,6 +373,7 @@ def save_total_teachers_timetable(filename:str,ext:str):
             teacher=teachers[i]
             ws.cell(start_row+i,1).value=teacher.name
             timetable=teacher.timetable_dataframe
+            plan_timetable=baseline.teacher_dataframe(teacher.name) if baseline else None
 
             for lesson in range(1,lesson_num+activity_num+1):
                 if lesson<=lesson_num:
@@ -314,7 +381,10 @@ def save_total_teachers_timetable(filename:str,ext:str):
                     ws.cell(6,start_column+lesson-1).value="%02d:%02d~%02d:%02d"%(cfg.lessons_time.value[str(lesson)][0][0],cfg.lessons_time.value[str(lesson)][0][1],cfg.lessons_time.value[str(lesson)][1][0],cfg.lessons_time.value[str(lesson)][1][1])
                     time=Time(day,lesson)
                     subject_name=timetable.loc[time.to_str(False,True),time.to_str(True,False)]
-                    ws.cell(start_row+i,start_column+lesson-1).value=subject_name
+                    cell=ws.cell(start_row+i,start_column+lesson-1)
+                    cell.value=subject_name
+                    if plan_timetable is not None and subject_name!=plan_timetable.loc[time.to_str(False,True),time.to_str(True,False)]:
+                        cell.fill=diff_fill
                 ws.column_dimensions[column_letter(start_column+lesson-1)].width=cfg.text_size.value+5
 
 
@@ -357,11 +427,12 @@ class SaveThread(QThread):
     success=Signal()
     error=Signal(str)
 
-    def __init__(self,filename: str,ext: str,file,parent=None):
+    def __init__(self,filename: str,ext: str,file,parent=None,baseline:Baseline|None=None):
         super().__init__(parent)
         self.filename=filename
         self.ext=ext
         self.file=file
+        self.baseline=baseline  # 对比基准方案，不为 None 时差异单元格标黄
         logging.debug(f"创建SaveThread实例")
 
     def run(self):
@@ -370,16 +441,16 @@ class SaveThread(QThread):
             start_time = time.time()
             if self.file=="all" or self.file=="classes":
                 logging.debug("导出各班课表（年级）")
-                save_grades_timetable(self.filename,self.ext)
+                save_grades_timetable(self.filename,self.ext,self.baseline)
             if self.file=="all" or self.file=="total_classes":
                 logging.debug("导出班级总表（横）")
-                save_total_grades_timetable(self.filename,self.ext)
+                save_total_grades_timetable(self.filename,self.ext,self.baseline)
             if self.file=="all" or self.file=="teachers":
                 logging.debug("导出教师课表（年级）")
-                save_teachers_timetable(self.filename,self.ext)
+                save_teachers_timetable(self.filename,self.ext,self.baseline)
             if self.file=="all" or self.file=="total_teachers":
                 logging.debug("导出教师总表（横）")
-                save_total_teachers_timetable(self.filename,self.ext)
+                save_total_teachers_timetable(self.filename,self.ext,self.baseline)
             if self.file=="cses":
                 logging.debug("导出CSES v2课表（YAML）")
                 export_cses_all(self.filename)

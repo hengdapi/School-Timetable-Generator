@@ -5,7 +5,7 @@ from PySide6.QtCore import QRectF,QByteArray
 from PySide6.QtGui import QKeySequence,QShortcut
 
 from core.generate_core import *
-from core.save_core import SaveThread
+from core.save_core import SaveThread,Baseline
 from core.system_notification import send_system_notification
 from core.taskbar_progress import TaskbarProgress
 from core.timetable_core import *
@@ -151,6 +151,12 @@ class Generate(QFrame):
         self.save_menu.addSeparator()
         self.save_menu.addAction(Action(QtGui.QIcon("images/cses.png"),"导出CSES课表v1",triggered=lambda :self.save_timetable("cses_v1"),toolTip="可直接导入Class Island、Class Widgets等班级大屏课表软件"))
         self.save_menu.addAction(Action(QtGui.QIcon("images/cses.png"),"导出CSES课表v2",triggered=lambda :self.save_timetable("cses"),toolTip="当前部分软件尚未支持，如课表软件提示导入失败请尝试v1版本导入"))
+        # 以保存的课程表方案为基准导出：与基准不同的单元格在 Excel 中标黄
+        self.compare_plan_name:str|None=None
+        self.compare_menu:CheckableMenu|None=None
+        self.save_menu.addSeparator()
+        self.save_button.pressed.connect(self.rebuild_compare_menu)
+        self.rebuild_compare_menu()
         self.save_button.setMenu(self.save_menu)
         add_widget(self.save_button,self.operation_layout,0)
 
@@ -1375,6 +1381,74 @@ class Generate(QFrame):
             logging.critical(f"生成课程表出错：\n{e}")
             show_error(self,error)
 
+    def rebuild_compare_menu(self):
+        """按当前已保存的方案重建"以方案为基准"子菜单
+
+        RoundMenu.clear() 不会清掉分隔线，所以每次都重建整个子菜单，
+        否则反复打开导出菜单会不断累积多余的分隔线。
+        """
+        try:
+            plan_names=list(cfg.timetable_plans.value.keys())
+            # 已选方案的记录可能在其他页面被删除，这里同步清掉
+            if self.compare_plan_name not in plan_names:
+                self.compare_plan_name=None
+            menu=CheckableMenu("以方案为基准（差异标黄）",self)
+            none_action=Action("不对比",triggered=lambda:self.set_compare_plan(None))
+            none_action.setCheckable(True)
+            none_action.setChecked(self.compare_plan_name is None)
+            menu.addAction(none_action)
+            if not plan_names:
+                hint=Action("暂无已保存的课程表方案")
+                hint.setEnabled(False)
+                menu.addAction(hint)
+            else:
+                menu.addSeparator()
+                for plan_name in plan_names:
+                    action=Action(plan_name,triggered=lambda checked=False,name=plan_name:self.set_compare_plan(name))
+                    action.setCheckable(True)
+                    action.setChecked(plan_name==self.compare_plan_name)
+                    menu.addAction(action)
+            if self.compare_menu is not None:
+                self.save_menu.removeMenu(self.compare_menu)
+                self.compare_menu.deleteLater()
+            self.compare_menu=menu
+            self.save_menu.addMenu(menu)
+        except Exception as error:
+            logging.debug(f"重建导出对比菜单出错：{error}")
+
+    def set_compare_plan(self,plan_name:str|None):
+        """设置导出时的对比基准方案（None 表示不对比）"""
+        self.compare_plan_name=plan_name
+        if plan_name:
+            logging.info(f"导出对比基准方案：{plan_name}")
+            Toast.info("已选择对比基准方案",f"导出时会把与「{plan_name}」不同的单元格标黄",parent=self,duration=3000)
+        else:
+            logging.info("取消导出对比基准方案")
+        self.rebuild_compare_menu()
+
+    def load_compare_baseline(self)->Baseline|None:
+        """读取对比基准方案；方案文件丢失时提示并取消对比，与当前设置不匹配时返回 None"""
+        plan_name=self.compare_plan_name
+        if not plan_name:
+            return None
+        plan_info=cfg.timetable_plans.value.get(plan_name)
+        if not plan_info:
+            self.set_compare_plan(None)
+            Toast.warning("对比基准方案已不存在","本次导出不标黄差异",parent=self,duration=3000)
+            return None
+        if not os.path.exists(os.path.join(appdata,plan_info["filename"])):
+            logging.warning(f"对比基准方案文件丢失：{plan_name}")
+            self.set_compare_plan(None)
+            Toast.error("对比基准方案文件已丢失","本次导出不标黄差异",parent=self,duration=3000)
+            return None
+        plan=read_plan_file(plan_info["filename"])
+        if not check_plan_compatible(plan):
+            logging.error(f"对比基准方案与当前设置不匹配：{plan_name}")
+            Toast.error("对比基准方案与当前设置不匹配","该方案不是在当前设置下生成的，无法对比",parent=self,duration=-1)
+            return None
+        logging.info(f"已加载对比基准方案：{plan_name}")
+        return Baseline(plan)
+
     def save_timetable(self,file):
         logging.info("导出按钮被点击")
         if self.total_left_subjects:
@@ -1382,6 +1456,11 @@ class Generate(QFrame):
             dialog=MessageBox("确认导出课程表吗？",f"班级课表中还有{self.total_left_subjects}门课程位于暂存区中，是否确认导出？",self)
             if not dialog.exec():
                 logging.info("用户取消导出（暂存区有课程）")
+                return
+        baseline=None
+        if file not in ("cses","cses_v1"):
+            baseline=self.load_compare_baseline()
+            if self.compare_plan_name and baseline is None:  # 方案不匹配：提示已给出，取消导出
                 return
         if file in ("cses","cses_v1"):
             # CSES 导出为每个班级一个 YAML 文件，需选择保存目录
@@ -1404,7 +1483,7 @@ class Generate(QFrame):
         name,ext=os.path.splitext(filename)
         if file in ("cses","cses_v1"):
             name,ext=filename,""
-        save_thread=SaveThread(name,ext,file,self)
+        save_thread=SaveThread(name,ext,file,self,baseline=baseline)
         save_thread.success.connect(self.on_save_success)
         save_thread.error.connect(self.on_save_error)
         save_thread.start()

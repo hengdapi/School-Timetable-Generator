@@ -4,6 +4,21 @@ import time
 from PySide6.QtCore import QThread
 
 from core.rules import *
+
+def teacher_day_limit_ok(clas:Class,time:Time,subject:Subject,extra:int=1)->bool:
+    """
+    检查把 subject 排到 time 后，任课老师当天的课时是否会超过“每天最多排几节课”规则
+
+    :param extra: 本次要新增的课时数；连堂时第二节还没写进课表，需要按 2 计算
+    """
+    for rule in lesson_info.rules:
+        if not isinstance(rule,TeacherMaxDayRule) or clas not in rule.scope:
+            continue
+        for teacher in clas.get_teachers(subject):
+            if teacher in rule.teachers and teacher.day_periods(time.day)+extra>rule.number:
+                return False
+    return True
+
 def check(clas: Class,time: Time,subject: Subject,failed_reasons:set|None=None,conflict_lessons:set|None=None,manual:bool=False,merged:bool=False,merged_failed_reasons:set|None=None) -> bool:
     try:
         if isinstance(failed_reasons,set):
@@ -80,6 +95,15 @@ def check(clas: Class,time: Time,subject: Subject,failed_reasons:set|None=None,c
                         if failed_reasons is None:
                             return False
                         failed_reasons.add(f"规则冲突：{subject} 的教师 {teacher} 不能在 {time} 排课")
+            elif isinstance(rule,TeacherMaxDayRule):
+                for teacher in teachers:
+                    if teacher not in rule.teachers:
+                        continue
+                    day_periods=teacher.day_periods(time.day)
+                    if day_periods>=rule.number:
+                        if failed_reasons is None:
+                            return False
+                        failed_reasons.add(f"规则冲突：{subject} 的教师 {teacher} 在 {time.to_str(True,False)} 已有 {day_periods} 节课，每天最多排 {rule.number} 节")
             elif manual and isinstance(rule,SubjectOrderRule):
                 if subject not in rule.subjects:
                     continue
@@ -455,11 +479,11 @@ class GenerateThread(QThread):
                             # 连堂
                             if clas.get_continue_times(subject)<clas.continue_num[subject] and clas.get_subject_left_num(subject)>=2:
                                 if clas.continue_num[subject]-clas.get_continue_times(subject)==clas.get_subject_left_num(subject)/2:
-                                    if check(clas,next_time,subject) and (cfg.allow_noon_continuous.value or curr_time.lesson!=cfg.morning_class_num.value) and curr_time.lesson!=cfg.day_class_num:
+                                    if teacher_day_limit_ok(clas,curr_time,subject,2) and check(clas,next_time,subject) and (cfg.allow_noon_continuous.value or curr_time.lesson!=cfg.morning_class_num.value) and curr_time.lesson!=cfg.day_class_num:
                                         add_continue=True
                                     else:
                                         continue
-                                elif check(clas,next_time,subject) and (cfg.allow_noon_continuous.value or curr_time.lesson!=cfg.morning_class_num.value) and curr_time.lesson!=cfg.day_class_num:
+                                elif teacher_day_limit_ok(clas,curr_time,subject,2) and check(clas,next_time,subject) and (cfg.allow_noon_continuous.value or curr_time.lesson!=cfg.morning_class_num.value) and curr_time.lesson!=cfg.day_class_num:
                                     add_continue=random.choice([True,False])
                                 if add_continue:
                                     clas.add_lesson(next_time,subject)

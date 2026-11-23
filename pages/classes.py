@@ -9,6 +9,7 @@
 - 文件导入、年级设置的实现与设置页保持一致。
 """
 import shutil
+import time
 
 from locals import *
 from pages.ui_widgets import PagedPage,WarningBanner,log_page_error,show_item_menu
@@ -204,6 +205,178 @@ def rename_reference(old_name:str,new_name:str):
         (merged_lesson[0],[new_name if clas==old_name else clas for clas in merged_lesson[1]])
         for merged_lesson in (cfg.merged_lessons.value or [])
     ]
+
+
+# =====================================================================
+# 新学年升年级
+# =====================================================================
+def promoted_class_name(class_name:str,old_grade:str,new_grade:str)->str:
+    """升年级后的班级名：把班级名里的年级名换成新年级，不含年级名时保持原名"""
+    if old_grade and old_grade in class_name:
+        return class_name.replace(old_grade,new_grade,1)
+    return class_name
+
+
+def rename_rule_references(rules:list[dict],rename:dict[str,str],graduated:set[str])->list[dict]:
+    """规则里的班级引用跟着改名，毕业班级的引用直接去掉"""
+    new_rules=[]
+    for rule in rules:
+        rule=dict(rule)
+        keep=True
+        for arg,value in list(rule.items()):
+            if isinstance(value,list):
+                rule[arg]=[rename.get(item,item) for item in value if item not in graduated]
+            elif isinstance(value,str):
+                if value in graduated:
+                    keep=False
+                    break
+                rule[arg]=rename.get(value,value)
+        # 生效范围里的班级全毕业后，这条规则已经没有作用
+        if "scope" in rule and not rule["scope"]:
+            keep=False
+        if keep:
+            new_rules.append(rule)
+    return new_rules
+
+
+def rename_merged_lessons(merged_lessons:list,rename:dict[str,str],graduated:set[str])->list[tuple]:
+    """并课设置里的班级引用跟着改名，不足两个班级的并课组直接去掉"""
+    new_merged_lessons=[]
+    for merged_lesson in merged_lessons:
+        subject,class_names=merged_lesson[0],list(merged_lesson[1])
+        class_names=[rename.get(class_name,class_name) for class_name in class_names if class_name not in graduated]
+        if len(class_names)>=2:
+            new_merged_lessons.append((subject,class_names))
+    return new_merged_lessons
+
+
+def build_promotion_plan(new_lowest_count:int=0)->dict:
+    """按当前年级顺序计算升年级方案
+
+    每个班级升入下一个年级，最高年级的班级毕业并移除；
+    new_lowest_count 大于 0 时在最低年级新建对应数量的班级，
+    并按顺序沿用最高年级各班的教学安排，为 0 时最低年级留空。
+    """
+    grades=dict(cfg.grades_info.value or {})
+    grade_names=list(grades.keys())
+    if len(grade_names)<2:
+        raise ValueError("至少需要两个年级才能升年级")
+
+    lessons=config_lessons()
+    rows={str(row.get("班级","")):row for row in lessons}
+    lowest_grade,top_grade=grade_names[0],grade_names[-1]
+
+    # 先建立改名关系：每个班级按自己所属年级升入下一个年级
+    rename={}
+    unchanged=[]
+    for i in range(len(grade_names)-1):
+        src_grade,dst_grade=grade_names[i],grade_names[i+1]
+        for class_name in grades.get(src_grade,[]):
+            if class_name not in rows:
+                continue
+            new_name=promoted_class_name(class_name,src_grade,dst_grade)
+            rename[class_name]=new_name
+            if new_name==class_name:
+                unchanged.append(class_name)
+    graduated={class_name for class_name in grades.get(top_grade,[]) if class_name in rows}
+
+    new_lessons=[]
+    for row in lessons:
+        class_name=str(row.get("班级",""))
+        if class_name in graduated:
+            continue
+        row=dict(row)
+        if class_name in rename:
+            row["班级"]=rename[class_name]
+        new_lessons.append(row)
+
+    # 可选：把最高年级的教学安排按顺序循环到新建的最低年级班级
+    new_classes=[]
+    copy_sources=[]
+    created_rows=[]
+    if new_lowest_count>0:
+        sources=[rows[class_name] for class_name in grades.get(top_grade,[]) if class_name in rows]
+        copy_sources=[str(row.get("班级","")) for row in sources]
+        for index in range(new_lowest_count):
+            class_name=f"{lowest_grade}{index+1}班"
+            if index<len(sources):
+                row=dict(sources[index])
+                row["班级"]=class_name
+            else:
+                row=build_lesson_row(class_name,{}, {})
+            created_rows.append(row)
+            new_classes.append(class_name)
+        # 新最低年级排在最前面，课程信息表的顺序才与年级顺序一致
+        new_lessons=created_rows+new_lessons
+
+    new_grades={}
+    for i,grade in enumerate(grade_names):
+        if i==0:
+            new_grades[grade]=list(new_classes)
+        else:
+            src_grade=grade_names[i-1]
+            new_grades[grade]=[
+                rename[class_name] for class_name in grades.get(src_grade,[])
+                if class_name in rename
+            ]
+
+    # 升年级后不能出现同名班级，否则后续生成、调课都会指向错误的班级
+    names=[str(row.get("班级","")) for row in new_lessons]
+    duplicates=sorted({name for name in names if names.count(name)>1})
+    if duplicates:
+        raise ValueError("升年级后班级名称重复："+"、".join(duplicates))
+
+    assigned={class_name for classes in grades.values() for class_name in classes}
+    ungraded=[class_name for class_name in rows if class_name not in assigned]
+
+    return {
+        "lessons":new_lessons,
+        "grades":new_grades,
+        "rules":rename_rule_references(cfg.rules.value or [],rename,graduated),
+        "merged_lessons":rename_merged_lessons(cfg.merged_lessons.value or [],rename,graduated),
+        "rename":rename,
+        "graduated":graduated,
+        "unchanged":unchanged,
+        "new_classes":new_classes,
+        "copy_sources":copy_sources,
+        "grade_names":grade_names,
+        "lowest_grade":lowest_grade,
+        "top_grade":top_grade,
+        "ungraded":ungraded,
+    }
+
+
+def promotion_preview(plan:dict)->list[str]:
+    """把升年级方案整理成对话框里的预览文本"""
+    grades=cfg.grades_info.value or {}
+    grade_names=plan["grade_names"]
+    lines=["升年级安排"]
+    for i in range(1,len(grade_names)):
+        src_grade,dst_grade=grade_names[i-1],grade_names[i]
+        count=sum(1 for class_name in grades.get(src_grade,[]) if class_name in plan["rename"])
+        lines.append(f"  {src_grade} → {dst_grade}：{count} 个班级")
+    lines.append(f"  {plan['top_grade']} 毕业：移除 {len(plan['graduated'])} 个班级")
+    if plan["new_classes"]:
+        lines.append(f"  {plan['lowest_grade']} 新建：{'、'.join(plan['new_classes'])}")
+        for index,class_name in enumerate(plan["new_classes"]):
+            if index<len(plan["copy_sources"]):
+                lines.append(f"    {class_name} ← {plan['copy_sources'][index]} 的任课老师与课时")
+            else:
+                lines.append(f"    {class_name}：暂无任课老师与课时，需手动填写")
+    else:
+        lines.append(f"  {plan['lowest_grade']}：暂不建班，升年级后请手动添加")
+    if plan["ungraded"]:
+        lines.append(f"  {UNGRADED}的班级不受影响：{'、'.join(plan['ungraded'])}")
+    if plan["unchanged"]:
+        lines.append("")
+        lines.append("以下班级名称不含年级名，升年级后将保持原名，请手动调整：")
+        lines.append("  "+"、".join(plan["unchanged"]))
+    if plan["rename"]:
+        lines.append("")
+        lines.append("班级改名明细")
+        for old_name,new_name in plan["rename"].items():
+            lines.append(f"  {old_name} → {new_name}")
+    return lines
 
 
 # =====================================================================
@@ -674,6 +847,91 @@ class TeacherMsgbox(MessageBoxBase):
         return True
 
 
+class PromoteMsgbox(MessageBoxBase):
+    """新学年升年级：按年级顺序把班级整体升一级，并处理毕业班与最低年级"""
+
+    def __init__(self,parent=None):
+        super().__init__(parent)
+        self.plan=None
+        grades=cfg.grades_info.value or {}
+        grade_names=list(grades.keys())
+        lowest_grade=grade_names[0] if grade_names else ""
+        top_grade=grade_names[-1] if grade_names else ""
+
+        subheader("新学年升年级",self,self.viewLayout)
+        write("年级顺序："+" → ".join(grade_names),self,self.viewLayout,0)
+        hint=BodyLabel("每个班级会升入下一个年级，最高年级的班级将从课程信息中移除；未归入年级的班级不受影响。")
+        hint.setWordWrap(True)
+        add_widget(hint,self.viewLayout,10)
+
+        write(f"最低年级（{lowest_grade}）的班级：",self,self.viewLayout,6)
+        self.keep_empty=RadioButton("暂不建班，升年级后由我手动添加（推荐）")
+        self.keep_empty.setChecked(True)
+        add_widget(self.keep_empty,self.viewLayout,6)
+
+        auto_layout=QHBoxLayout()
+        self.auto_create=RadioButton("新建班级，并沿用最高年级的任课老师与每周课时")
+        add_widget(self.auto_create,auto_layout,8)
+        count_label=BodyLabel("新建班级数：")
+        add_widget(count_label,auto_layout,4)
+        self.count_spin=SpinBox()
+        self.count_spin.setRange(1,99)
+        # 默认按原最低年级的规模建班，比毕业班数量更接近新生人数
+        self.count_spin.setValue(max(len(grades.get(lowest_grade,[])) or len(grades.get(top_grade,[])) or 1,1))
+        self.count_spin.setEnabled(False)
+        auto_layout.addWidget(self.count_spin)
+        auto_layout.addStretch(1)
+        self.viewLayout.addLayout(auto_layout)
+
+        # 两个单选按钮放进同一个按钮组，避免分别放进布局后互斥失效
+        self.mode_group=QButtonGroup(self)
+        self.mode_group.addButton(self.keep_empty)
+        self.mode_group.addButton(self.auto_create)
+
+        self.preview=PlainTextEdit()
+        self.preview.setReadOnly(True)
+        self.preview.setFont(fonts.write)
+        self.preview.setMinimumWidth(680)
+        self.preview.setFixedHeight(220)
+        add_widget(self.preview,self.viewLayout,10)
+
+        note=BodyLabel("升年级前会自动备份当前设置；已保存的课表方案不会随升年级改名。\n新建班级只沿用任课老师与课时，不复制规则与并课设置。")
+        note.setWordWrap(True)
+        add_widget(note,self.viewLayout,0)
+
+        self.keep_empty.toggled.connect(self.update_preview)
+        self.auto_create.toggled.connect(self.count_spin.setEnabled)
+        self.auto_create.toggled.connect(self.update_preview)
+        self.count_spin.valueChanged.connect(self.update_preview)
+
+        self.yesButton.setText("升年级")
+        self.cancelButton.setText("取消")
+        self.update_preview()
+
+    def current_count(self)->int:
+        """按当前选择返回最低年级要新建的班级数，0 表示不建班"""
+        return self.count_spin.value() if self.auto_create.isChecked() else 0
+
+    def update_preview(self):
+        try:
+            self.plan=build_promotion_plan(self.current_count())
+        except Exception as error:
+            self.plan=None
+            self.preview.setPlainText(f"无法升年级：{error}")
+            self.yesButton.setEnabled(False)
+            return
+        self.yesButton.setEnabled(True)
+        self.preview.setPlainText("\n".join(promotion_preview(self.plan)))
+
+    def validate(self) -> bool:
+        try:
+            self.plan=build_promotion_plan(self.current_count())
+        except Exception as error:
+            Toast.error("无法升年级",str(error),parent=self,duration=3000)
+            return False
+        return True
+
+
 # =====================================================================
 # 课程信息页面
 # =====================================================================
@@ -782,6 +1040,12 @@ class Classes(PagedPage):
         self.grade_down_button.clicked.connect(lambda:self.change_grade_pos("down"))
         add_widget(self.grade_down_button,grade_operations_layout)
         grade_operations_layout.addStretch(1)
+
+        self.promote_button=button("新学年升年级",page,grade_operations_layout,0)
+        self.promote_button.setIcon(FluentIcon.CALENDAR)
+        self.promote_button.setFixedWidth(200)
+        self.promote_button.setToolTip("按当前年级顺序把班级整体升一级，并处理毕业班与新最低年级")
+        self.promote_button.clicked.connect(self.promote_grades)
 
         self.grade_table=LineTableWidget()
         self.grade_table.setColumnCount(2)
@@ -920,12 +1184,13 @@ class Classes(PagedPage):
         teacher_operations_layout.addStretch(1)
 
         self.teacher_table=LineTableWidget()
-        self.teacher_table.setColumnCount(4)
-        self.teacher_table.setHorizontalHeaderLabels(["教师","任教学科","任教班级","每周课时"])
+        self.teacher_table.setColumnCount(5)
+        self.teacher_table.setHorizontalHeaderLabels(["教师","任教学科","任教班级","每周课时","各班级任课明细"])
         self.teacher_table.setColumnWidth(0,200)
         self.teacher_table.setColumnWidth(1,300)
         self.teacher_table.setColumnWidth(2,600)
         self.teacher_table.setColumnWidth(3,150)
+        self.teacher_table.setColumnWidth(4,700)
         self.teacher_table.setWordWrap(False)
         self.teacher_table.verticalHeader().hide()
         self.teacher_table.setEditTriggers(TableWidget.NoEditTriggers)
@@ -1067,6 +1332,45 @@ class Classes(PagedPage):
         self.refresh_all()
         self.grade_table.setCurrentIndex(self.grade_table.model().index(target,0))
         self.refresh_grade_button()
+
+    def promote_grades(self):
+        """新学年升年级：整体升一级，并按用户选择处理毕业班与最低年级"""
+        grades=cfg.grades_info.value or {}
+        if len(grades)<2:
+            MessageBox(
+                "无法升年级",
+                "至少需要两个年级才能升年级。\n请先在“年级”页添加新年级。",
+                self
+            ).exec()
+            return
+        msgbox=PromoteMsgbox(self)
+        if not msgbox.exec():
+            return
+        plan=msgbox.plan
+        if not plan:
+            return
+
+        # 升年级会删除毕业班级并改写班级名，先留一份设置备份
+        try:
+            backup_file=os.path.join(appdata,f"settings_before_promotion_{time.strftime('%Y%m%d-%H%M%S')}.json")
+            shutil.copy(settings_file,backup_file)
+            logging.info(f"升年级前已备份设置：{backup_file}")
+        except Exception:
+            logging.warning(f"升年级前备份设置失败：\n{traceback.format_exc()}")
+
+        cfg.lessons_info.value=plan["lessons"]
+        cfg.grades_info.value=plan["grades"]
+        cfg.rules.value=plan["rules"]
+        cfg.merged_lessons.value=plan["merged_lessons"]
+        save_settings()
+        self.refresh_all()
+        self.mark_pending()
+
+        summary=f"已移除 {len(plan['graduated'])} 个毕业班级"
+        if plan["new_classes"]:
+            summary+=f"，{plan['lowest_grade']}新建 {len(plan['new_classes'])} 个班级"
+        Toast.success("升年级完成",summary+"，重启应用后生效",parent=self,duration=4000)
+        logging.info(f"升年级完成：{summary}")
 
     # ------------------------------------------------------------------
     # 班级
@@ -1322,20 +1626,37 @@ class Classes(PagedPage):
                 hours+=row_hours(row,subject)
         return subjects,classes,hours
 
+    def teacher_class_details(self,teacher_name:str)->list[str]:
+        """某位老师在各班任教的学科与课时，按班级整理成可读文本"""
+        subjects=config_subjects()
+        details=[]
+        for row in config_lessons():
+            class_name=str(row.get("班级",""))
+            lessons=[]
+            for subject in subjects:
+                if teacher_name in row_teachers(row,subject):
+                    lessons.append(f"{subject} {row_hours(row,subject)}课时")
+            if lessons:
+                details.append(f"{class_name}："+"、".join(lessons))
+        return details
+
     def show_teachers(self):
         teachers=config_teachers()
         self.teacher_table.setRowCount(len(teachers))
         for r,teacher in enumerate(teachers):
             subjects,classes,hours=self.teacher_statistics(teacher)
+            details=self.teacher_class_details(teacher)
             values=[
                 teacher,
                 "、".join(subjects) if subjects else "（暂未任教）",
                 "、".join(classes) if classes else "（暂未任教）",
                 str(hours),
+                "；".join(details) if details else "（暂未任教）",
             ]
             for c,value in enumerate(values):
                 item=QTableWidgetItem(value)
                 item.setTextAlignment(Qt.AlignCenter)
+                item.setToolTip(value)
                 self.teacher_table.setItem(r,c,item)
 
     def show_teacher_menu(self,pos):

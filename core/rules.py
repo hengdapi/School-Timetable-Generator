@@ -132,6 +132,23 @@ class TeacherAvoidTimeRule(Rule):
             return False
         return True
 
+class TeacherMaxDayRule(Rule):
+    type="teacher_max_day"
+    text="{teachers}|老师每天最多排|{number}|节课"
+    desc="指定老师每天最多排的课时数，可用于控制教师每天的工作量"
+    args={"teachers":RuleArg("teachers","multi"),"number":RuleArg("number","int")}
+    def __init__(self,scope:list[str],number:int,teachers:list[str]):
+        super().__init__(scope)
+        self.number=number
+        self.teachers=[lesson_info.teachers.get(teacher_name) for teacher_name in teachers]
+
+    def check_conflict(self,other: Rule):
+        if not set(other.scope)&set(self.scope):
+            return True
+        if isinstance(other,TeacherMaxDayRule) and set(other.teachers)&set(self.teachers):
+            return False
+        return True
+
 class PriorityTimeRule(Rule):
     type="priority_time"
     text="{times}|优先排|{subjects}|学科"
@@ -280,7 +297,8 @@ rule_types={
     "half_num": HalfNumRule,
     "subject_order": SubjectOrderRule,
     "avoid_teacher": AvoidTeacherRule,
-    "teacher_avoid_time": TeacherAvoidTimeRule
+    "teacher_avoid_time": TeacherAvoidTimeRule,
+    "teacher_max_day": TeacherMaxDayRule
 }
 
 def get_rule(**kwargs)->Rule:

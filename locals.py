@@ -326,6 +326,16 @@ class Teacher:
             cnt+=len(self.timetable[time.all_week])
         return cnt
 
+    def day_periods(self,day:int)->int:
+        """
+        统计教师在指定星期几实际占用的课节数
+
+        同一节次上的单双周课程、并课只算 1 节；用于限制老师每天的上课节数
+        :param day: 星期几（1~5）
+        :return: 该天占用的课节数
+        """
+        return sum(1 for lesson in range(1,cfg.day_class_num+1) if self.is_busy(Time(day,lesson)))
+
     def check(self,time:Time,subject:Subject,failed_reasons:set|None=None,conflict_lessons:set|None=None)->bool:
         if not self.is_busy(time):
             return True
