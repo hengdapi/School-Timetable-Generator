@@ -24,9 +24,20 @@ _dark_colors={"yes":QColor(100,200,100),"no":QColor(200,100,100),"curr":QColor(1
 colors=dict(_light_colors)
 
 def refresh_colors()->dict:
-    """按当前实际主题刷新高亮配色（原地更新 colors）"""
+    """按当前实际主题刷新高亮配色（原地更新 colors），并叠加用户自定义配色"""
     colors.clear()
     colors.update(_dark_colors if isDarkTheme() else _light_colors)
+    # 自定义配色按 key 覆盖默认色，空字典表示使用默认配色
+    for key, value in (cfg.temp_export_colors.value or {}).items():
+        if key in colors:
+            colors[key] = QColor(value)
+    # 预览图例配色区分浅色/深色模式
+    custom_legend = cfg.preview_legend_colors.value or {}
+    theme_key = "dark" if isDarkTheme() else "light"
+    group = custom_legend.get(theme_key) if ("light" in custom_legend or "dark" in custom_legend) else custom_legend
+    for key, value in (group or {}).items():
+        if key in colors:
+            colors[key] = QColor(value)
     return colors
 
 refresh_colors()

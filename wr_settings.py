@@ -35,6 +35,15 @@ class Settings(QConfig):
     preview_splitter_state=ConfigItem("ui","preview_splitter_state",None)
     window_geometry=ConfigItem("ui","window_geometry",None)
     window_maximized=ConfigItem("ui","window_maximized",False)
+    check_update_on_startup=OptionsConfigItem("app","check_update_on_startup",True,BoolValidator())
+
+    # 个性化
+    mica_enabled=OptionsConfigItem("personalization","mica_enabled",True,BoolValidator())
+    theme_color_follow_system=OptionsConfigItem("personalization","theme_color_follow_system",True,BoolValidator())
+
+    # 自定义配色（空字典表示使用默认配色）
+    temp_export_colors=ConfigItem("colors","temp_export_colors",{})
+    preview_legend_colors=ConfigItem("colors","preview_legend_colors",{})
 
     timetable_plans=ConfigItem("timetable","timetable_plans",{})
 

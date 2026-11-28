@@ -4,11 +4,12 @@ import darkdetect
 from PySide6 import QtWidgets
 from PySide6.QtGui import QIcon,QFont
 from PySide6.QtCore import QLocale,QSize,QByteArray,QTimer,QEvent,Qt
-from qfluentwidgets_pro import MSFluentWindow,SplashScreen,FluentTranslator,setThemeColor,setTheme,Theme,qconfig
+from qfluentwidgets_pro import MSFluentWindow,SplashScreen,FluentTranslator,setThemeColor,setTheme,Theme,qconfig,NavigationItemPosition
 from qfluentwidgets_pro.common.icon import FluentIcon
 
 from locals import lesson_info
-from pages import home,settings,generate,classes
+from core.update_core import check_update
+from pages import home,settings,generate,classes,app_settings
 from qframelesswindow.utils import getSystemAccentColor
 from wr_settings import save_settings, cfg
 
@@ -18,9 +19,9 @@ class Window(MSFluentWindow):
         logging.debug("初始化主窗口")
         # 记录普通状态下的几何信息，用于关闭时保存，避免 showNormal()/saveGeometry() 不同步
         self._normal_geometry = None
-        if sys.platform in ["win32","darwin"]:
+        if sys.platform in ["win32","darwin"] and cfg.theme_color_follow_system.value:
             setThemeColor(getSystemAccentColor(),save=False)
-        setTheme(Theme.AUTO,save=False)
+        setTheme(cfg.themeMode.value,save=False)
         self.setWindowTitle("课程表生成器")
         self.setWindowIcon(QIcon("logo.ico"))
         self.setFont(QFont("Microsoft YaHei", 20))
@@ -62,17 +63,32 @@ class Window(MSFluentWindow):
         self.settings=settings.Settings()
         self.generate=generate.Generate()
         self.classes=classes.Classes()
+        self.app_settings=app_settings.AppSettings()
 
         self.addSubInterface(self.home,FluentIcon.HOME,"主页")
         self.addSubInterface(self.classes,FluentIcon.INFO,"课程信息")
         self.addSubInterface(self.settings,FluentIcon.SETTING,"排课设置")
         self.addSubInterface(self.generate,FluentIcon.BRUSH,"生成")
+        self.addSubInterface(self.app_settings,FluentIcon.APPLICATION,"应用设置",position=NavigationItemPosition.BOTTOM)
         logging.debug("已添加所有子页面")
+        
+        # 应用个性化设置（云母效果）
+        self.setMicaEffectEnabled(cfg.mica_enabled.value)
+        # 主题切换后重新应用云母效果（其背景色取决于当前明暗主题）
+        qconfig.themeChangedFinished.connect(self._on_theme_changed_finished)
 
         splashScreen.finish()
         # 监听系统颜色模式，运行时跟随系统热切换（无需重启）
         self._init_system_theme_watcher()
+        # 启动时检查更新（由应用设置页的开关控制）
+        if cfg.check_update_on_startup.value:
+            QTimer.singleShot(500, lambda: check_update(self))
         logging.info("主窗口初始化完成")
+
+    def _on_theme_changed_finished(self):
+        """主题切换完成后重新应用云母效果，使背景色匹配新的明暗主题"""
+        if cfg.mica_enabled.value and sys.platform == "win32":
+            self.setMicaEffectEnabled(True)
 
     def _init_system_theme_watcher(self):
         """定时检测系统颜色模式（读取注册表/系统设置，开销极小）"""
@@ -84,6 +100,11 @@ class Window(MSFluentWindow):
     def _on_system_theme_tick(self):
         """系统颜色模式发生变化时热切换界面主题"""
         try:
+            # 主题色跟随系统强调色
+            if cfg.theme_color_follow_system.value and sys.platform == "win32":
+                system_color = getSystemAccentColor()
+                if system_color != qconfig.themeColor.value:
+                    setThemeColor(system_color, save=False)
             # 仅在“跟随系统”模式下生效；若用户手动指定过颜色模式则不覆盖
             if cfg.themeMode.value is not Theme.AUTO:
                 return
