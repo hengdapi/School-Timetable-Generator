@@ -6,7 +6,7 @@ from pages.timeline import TimelineEditor
 from pages.ui_widgets import *
 
 class RuleMessageBox(MessageBoxBase):
-    def __init__(self,parent=None,edit=False,rule:Rule=None):
+    def __init__(self,parent=None,edit=False,rule:Rule=None,default_type:str=None):
         super().__init__(parent)
         self.curr_rule=rule
         self.edit=edit
@@ -31,6 +31,13 @@ class RuleMessageBox(MessageBoxBase):
             self.show_rule_strings()
         else:
             self.rule_combo.setCurrentIndex(-1)
+            if default_type in rule_types:
+                for i in range(self.rule_combo.count()):
+                    if self.rule_combo.itemData(i)[1]==default_type:
+                        self.rule_combo.setCurrentIndex(i)
+                        # 此时信号还没连接，需要手动渲染一次参数输入控件
+                        self.show_rule_strings()
+                        break
         self.rule_combo.currentIndexChanged.connect(self.show_rule_strings)
 
     def check_rule(self,new_rule:Rule):
@@ -310,7 +317,8 @@ class Settings(PagedPage):
 
     def add_rule(self):
         logging.info("用户点击添加规则按钮")
-        rule_dialog=RuleMessageBox(self)
+        current_type=self.rule_type_list.currentItem().data(Qt.UserRole)
+        rule_dialog=RuleMessageBox(self,default_type=current_type)
         if rule_dialog.exec():
             cfg.rules.value.append(rule_dialog.new_rule.to_dict())
             save_settings()
@@ -327,23 +335,22 @@ class Settings(PagedPage):
         logging.info("用户编辑规则")
         rule_dialog=RuleMessageBox(self,True,curr_rule)
         if rule_dialog.exec():
-            rule_index=self.rule_list.row(curr_item)
             old_rule=curr_rule.to_dict()
             new_rule=rule_dialog.new_rule.to_dict()
-            # 原地替换，保持规则的原有顺序不变
+            # 原地替换，保持规则的原有顺序不变（筛选视图下行号不是完整列表的下标）
             if old_rule in cfg.rules.value:
                 cfg.rules.value[cfg.rules.value.index(old_rule)]=new_rule
-            elif 0<=rule_index<len(cfg.rules.value):
-                cfg.rules.value[rule_index]=new_rule
             else:
                 cfg.rules.value.append(new_rule)
             save_settings()
             # 重新应用规则，让编辑结果立刻写到各班级对象上
             apply_rules()
             self.show_rules()
-            # 保持编辑后规则的选中状态
-            if rule_index<self.rule_list.count():
-                self.rule_list.setCurrentRow(rule_index)
+            # 按规则对象保持编辑后的选中状态；改成其他类型后可能已不在当前筛选中
+            for row in range(self.rule_list.count()):
+                if self.rule_list.item(row).data(Qt.UserRole)==rule_dialog.new_rule:
+                    self.rule_list.setCurrentRow(row)
+                    break
             logging.info("规则编辑成功")
         else:
             logging.debug("用户取消编辑规则")
@@ -357,9 +364,7 @@ class Settings(PagedPage):
             save_settings()
             # 重新应用规则，把被删除规则产生的副作用一并清除
             apply_rules()
-            self.rule_list.takeItem(self.rule_list.row(selected_rule))
-            self.del_rule_button.setEnabled(bool(len(lesson_info.rules)))
-            self.edit_rule_button.setEnabled(bool(len(lesson_info.rules)))
+            self.show_rules()
             logging.info("规则删除成功")
         except Exception as error:
             e=traceback.format_exc()
@@ -368,10 +373,20 @@ class Settings(PagedPage):
 
     def show_rules(self):
         self.rule_list.clear()
+        self.edit_rule_button.setEnabled(False)
+        self.del_rule_button.setEnabled(False)
+        current_item=self.rule_type_list.currentItem()
+        rule_type=current_item.data(Qt.UserRole) if current_item else None
         for rule in lesson_info.rules:
+            if rule_type is not None and rule.type!=rule_type:
+                continue
             item=QListWidgetItem(str(rule))
             item.setData(Qt.UserRole,rule)
             self.rule_list.addItem(item)
+
+    def on_rule_type_changed(self):
+        """切换左侧规则类型：右侧只显示该类型，按钮状态随之重置"""
+        self.show_rules()
 
     def show_rule_menu(self,pos):
         """规则列表右键菜单：编辑、删除"""
@@ -382,12 +397,19 @@ class Settings(PagedPage):
         )
 
     def on_drag_rules(self):
+        current_item=self.rule_type_list.currentItem()
+        rule_type=current_item.data(Qt.UserRole) if current_item else None
+        visible=[self.rule_list.item(i).data(Qt.UserRole) for i in range(self.rule_list.count())]
+        visible_iter=iter(visible)
+
+        # 筛选状态下只替换同类型规则的位置，其他类型的规则保持原顺序与内容，避免拖拽时丢失
         new_rules=[]
-        for i in range(self.rule_list.count()):
-            item=self.rule_list.item(i)
-            rule=item.data(Qt.UserRole)
-            if rule:
-                new_rules.append(rule.to_dict())
+        for rule,rule_data in zip(lesson_info.rules,cfg.rules.value):
+            if rule_type is None or rule.type==rule_type:
+                replacement=next(visible_iter,None)
+                new_rules.append(replacement.to_dict() if replacement is not None else rule_data)
+            else:
+                new_rules.append(rule_data)
 
         # 更新配置并保存
         cfg.rules.value=new_rules
@@ -608,6 +630,23 @@ class Settings(PagedPage):
         self.del_rule_button.clicked.connect(self.del_rule)
         rule_list_layout.addStretch(1)
 
+        # 左侧：规则类型筛选；右侧：该类型下的规则列表
+        rule_body_layout=QHBoxLayout()
+        layout.addLayout(rule_body_layout)
+
+        self.rule_type_list=ListWidget()
+        self.rule_type_list.setFixedWidth(160)
+        all_item=QListWidgetItem("全部")
+        all_item.setData(Qt.UserRole,None)
+        self.rule_type_list.addItem(all_item)
+        for rule_type,rule_class in rule_types.items():
+            item=QListWidgetItem(rule_class.name or rule_class.type)
+            item.setData(Qt.UserRole,rule_type)
+            item.setToolTip(f"{rule_class.text}\n{rule_class.desc}")
+            self.rule_type_list.addItem(item)
+        self.rule_type_list.setCurrentRow(0)
+        rule_body_layout.addWidget(self.rule_type_list)
+
         self.rule_list=RoundListWidget()
         self.rule_list.setDragEnabled(True)
         self.rule_list.setDropIndicatorShown(True)
@@ -617,8 +656,9 @@ class Settings(PagedPage):
         self.rule_list.setContextMenuPolicy(Qt.CustomContextMenu)
         self.rule_list.customContextMenuRequested.connect(self.show_rule_menu)
         self.rule_list.model().rowsMoved.connect(self.on_drag_rules)
+        self.rule_type_list.currentItemChanged.connect(self.on_rule_type_changed)
+        rule_body_layout.addWidget(self.rule_list,1)
         self.show_rules()
-        add_widget(self.rule_list,layout)
 
         return page
 
@@ -665,6 +705,8 @@ class Settings(PagedPage):
         add_widget(self.average_subjects_card,layout,0)
         self.forbid_noon_continuous_card=SwitchSettingCard(FluentIcon.CALENDAR,"允许跨上下午连堂","允许将连堂课排在上午最后一节和下午第一节",cfg.allow_noon_continuous)
         add_widget(self.forbid_noon_continuous_card,layout,0)
+        self.count_noon_teacher_continue_card=SwitchSettingCard(FluentIcon.CALENDAR,"教师连堂统计跨上下午","仅影响“老师每天最多连堂”规则：是否把上午最后一节与下午第一节算作连堂",cfg.count_noon_teacher_continue)
+        add_widget(self.count_noon_teacher_continue_card,layout,0)
         self.max_tries_card=RangeSettingCard(cfg.max_tries,FluentIcon.CANCEL,"最大尝试次数","设置自动生成时同一时间最多尝试生成多少次，如果在尝试次数内无法生成出完全满足规则的课表，则会跳过该时间，并把剩余课程放在暂存区中")
         add_widget(self.max_tries_card,layout)
 

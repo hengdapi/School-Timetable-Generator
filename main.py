@@ -4,7 +4,7 @@ import darkdetect
 from PySide6 import QtWidgets
 from PySide6.QtGui import QIcon,QFont
 from PySide6.QtCore import QLocale,QSize,QByteArray,QTimer,QEvent,Qt
-from qfluentwidgets_pro import MSFluentWindow,SplashScreen,FluentTranslator,setThemeColor,setTheme,Theme,qconfig,NavigationItemPosition
+from qfluentwidgets_pro import MSFluentWindow,SplashScreen,FluentTranslator,setThemeColor,setTheme,Theme,qconfig,NavigationItemPosition,MessageBox,PushButton
 from qfluentwidgets_pro.common.icon import FluentIcon
 
 from locals import lesson_info
@@ -153,16 +153,29 @@ class Window(MSFluentWindow):
         """窗口关闭时保存 geometry 和最大化状态到配置"""
         try:
             if not lesson_info.saved:
-                reply=QtWidgets.QMessageBox.question(self,"方案未保存","您当前的方案未保存，是否前往保存？\n若不保存，即使您已经导出了Excel版课程表，也无法再恢复当前方案了",QtWidgets.QMessageBox.Yes|QtWidgets.QMessageBox.No|QtWidgets.QMessageBox.Cancel)
-                if reply==QtWidgets.QMessageBox.Yes:
+                dialog=MessageBox(
+                    "方案未保存",
+                    "您当前的方案未保存，是否前往保存？\n若不保存，即使您已经导出了Excel版课程表，也无法再恢复当前方案了",
+                    self
+                )
+                dialog.yesButton.setText("前往保存")
+                dialog.cancelButton.setText("取消")
+                # 追加“不保存退出”按钮，保留原三选语义：前往保存 / 不保存退出 / 取消
+                discard_button=PushButton("不保存退出",dialog.buttonGroup)
+                discard_button.clicked.connect(lambda: dialog.done(2))
+                dialog.buttonLayout.insertWidget(1,discard_button,1,Qt.AlignmentFlag.AlignVCenter)
+
+                reply=dialog.exec()
+                if reply==QtWidgets.QDialog.Rejected:        # 取消关闭
+                    e.ignore()
+                    return
+                if reply==QtWidgets.QDialog.Accepted:        # 前往保存
                     self.switchTo(self.generate)
-                    self.generate.save_plan()
+                    self.generate.manage_plan()
                     if not lesson_info.saved:
                         e.ignore()
                         return
-                elif reply==QtWidgets.QMessageBox.Cancel:
-                    e.ignore()
-                    return
+                # reply == 2：不保存，直接退出
 
             is_max = self.isMaximized()
             cfg.window_maximized.value = is_max

@@ -1642,7 +1642,7 @@ class Generate(QFrame):
         """退出临时课表模式：保留当前课表，清除调课/代课标记"""
         if not self.temp_mode:
             return
-        dialog=MessageBox("退出临时课表模式？","退出后当前课表会保留，但调课/代课的导出标记会被清除；如需长期保留这份课表，请在退出后通过“管理课程表方案”保存。",self)
+        dialog=MessageBox("退出临时课表模式？","退出后永久调课会保留，但调课/临时代课的导出标记和更改会被清除",self)
         if not dialog.exec():
             return
         had_changes=bool(self.temp_changes or self.substitutions)

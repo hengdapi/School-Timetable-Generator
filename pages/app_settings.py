@@ -4,7 +4,7 @@ import time
 import webbrowser
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QIcon, QColor
+from PySide6.QtGui import QIcon
 from qframelesswindow.utils import getSystemAccentColor
 
 from core.update_core import check_update

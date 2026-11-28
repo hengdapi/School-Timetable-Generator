@@ -12,6 +12,7 @@ class RuleArg:
 
 class Rule:
     type=""
+    name=""
     text=""
     desc=""
     args:dict[str,RuleArg]={}
@@ -64,6 +65,7 @@ class Rule:
 
 class SetTimeRule(Rule):
     type="set_time"
+    name="必须排"
     text="{times}|必须排|{subject}|学科"
     desc="必须在指定时间排指定学科的课程"
     args={"times":RuleArg("times","multi"),"subject":RuleArg("subject","single")}
@@ -82,6 +84,7 @@ class SetTimeRule(Rule):
 
 class TeacherSetTimeRule(Rule):
     type="teacher_set_time"
+    name="老师指定时间排课"
     text="{teachers}|老师必须在|{times}|排课"
     desc="指定老师必须在指定时间排课"
     args={"teachers":RuleArg("teachers","multi"),"times":RuleArg("times","multi")}
@@ -99,6 +102,7 @@ class TeacherSetTimeRule(Rule):
 
 class AvoidTimeRule(Rule):
     type="avoid_time"
+    name="不能排"
     text="{times}|不能排|{subjects}|学科"
     desc="指定时间不能排指定学科的课程，可用于空出学科教研的时间"
     args={"times":RuleArg("times","multi"),"subjects":RuleArg("subjects","multi")}
@@ -117,6 +121,7 @@ class AvoidTimeRule(Rule):
 
 class TeacherAvoidTimeRule(Rule):
     type="teacher_avoid_time"
+    name="老师不能排"
     text="{teachers}|老师不能在|{times}|排课"
     desc="指定老师不能在指定时间排课"
     args={"teachers":RuleArg("teachers","multi"),"times":RuleArg("times","multi")}
@@ -134,6 +139,7 @@ class TeacherAvoidTimeRule(Rule):
 
 class TeacherMaxDayRule(Rule):
     type="teacher_max_day"
+    name="老师每天最多排"
     text="{teachers}|老师每天最多排|{number}|节课"
     desc="指定老师每天最多排的课时数，可用于控制教师每天的工作量"
     args={"teachers":RuleArg("teachers","multi"),"number":RuleArg("number","int")}
@@ -149,8 +155,27 @@ class TeacherMaxDayRule(Rule):
             return False
         return True
 
+class TeacherMaxContinueRule(Rule):
+    type="teacher_max_continue"
+    name="老师每天最多连堂"
+    text="{teachers}|老师每天最多连堂|{number}|节"
+    desc="指定老师每天最多连续上课的节数（不同学科也计入连续），超过该数量的连堂将不允许\n跨上下午是否算连堂由功能设置中的“教师连堂统计跨上下午”决定"
+    args={"teachers":RuleArg("teachers","multi"),"number":RuleArg("number","int")}
+    def __init__(self,scope:list[str],number:int,teachers:list[str]):
+        super().__init__(scope)
+        self.number=number
+        self.teachers=[lesson_info.teachers.get(teacher_name) for teacher_name in teachers]
+
+    def check_conflict(self,other: Rule):
+        if not set(other.scope)&set(self.scope):
+            return True
+        if isinstance(other,TeacherMaxContinueRule) and set(other.teachers)&set(self.teachers):
+            return False
+        return True
+
 class PriorityTimeRule(Rule):
     type="priority_time"
+    name="优先排"
     text="{times}|优先排|{subjects}|学科"
     desc="指定时间优先排指定学科的课程"
     args={"times":RuleArg("times","multi"),"subjects":RuleArg("subjects","multi")}
@@ -169,6 +194,7 @@ class PriorityTimeRule(Rule):
 
 class SetNumRule(Rule):
     type="set_num"
+    name="同时最多排"
     text="{subjects}|学科同一时间最多排|{number}|节课"
     desc="指定学科同一时间最多排指定数量的课程，该规则可用于防止专业课教室冲突"
     args={"number":RuleArg("number","int"),"subjects":RuleArg("subjects","multi")}
@@ -186,6 +212,7 @@ class SetNumRule(Rule):
 
 class AvoidSubjectRule(Rule):
     type="avoid_subject"
+    name="学科不能同时排"
     text="{subjectsA}|学科与|{subjectsB}|学科不能排在同一时间"
     desc="指定的两门学科不能排在同一时间，该规则可用于防止专业课教室冲突"
     args={"subjectsA":RuleArg("subjectsA","multi"),"subjectsB":RuleArg("subjectsB","multi")}
@@ -206,6 +233,7 @@ class AvoidSubjectRule(Rule):
 
 class AvoidTeacherRule(Rule):
     type="avoid_teacher"
+    name="老师不能同时排"
     text="{teachersA}|老师与|{teachersB}|老师不能在同一时间排课"
     desc="指定的两位教师不能在同一时间排课"
     args={"teachersA":RuleArg("teachersA","multi"),"teachersB":RuleArg("teachersB","multi")}
@@ -226,6 +254,7 @@ class AvoidTeacherRule(Rule):
 
 class SetContinueRule(Rule):
     type="set_continue"
+    name="学科每周连堂"
     text="{subjects}|学科每周连堂|{number}|次"
     desc="指定学科每周连堂次数，如每周需要1节作文课，可设置语文课每周连堂1次"
     args={"number":RuleArg("number","int"),"subjects":RuleArg("subjects","multi")}
@@ -243,8 +272,30 @@ class SetContinueRule(Rule):
             return False
         return True
 
+class ContinueAliasRule(Rule):
+    type="continue_alias"
+    name="学科视为"
+    text="将|{subjectA}|当作|{subjectB}|统计连堂"
+    desc="统计连堂时把学科A视为学科B；仅影响连堂次数，不影响排课数量等其他规则"
+    args={"subjectA":RuleArg("subjectA","single"),"subjectB":RuleArg("subjectB","single")}
+    def __init__(self,scope:list[str],subjectA:str,subjectB:str):
+        super().__init__(scope)
+        self.subjectA=lesson_info.subjects.get(subjectA)
+        self.subjectB=lesson_info.subjects.get(subjectB)
+
+    def validate(self)->bool:
+        return self.subjectA is not None and self.subjectB is not None and self.subjectA!=self.subjectB
+
+    def check_conflict(self,other: Rule):
+        if not set(other.scope)&set(self.scope):
+            return True
+        if isinstance(other,ContinueAliasRule) and self.subjectA==other.subjectA:
+            return False
+        return True
+
 class HalfNumRule(Rule):
     type="half_num"
+    name="单双周"
     text="{subjects}|学科两周排一次课"
     desc="设置学科为单双周课程，用于缓解学科数量过多，可将优先级较低的学科设置为单双周课程"
     args={"subjects":RuleArg("subjects","multi")}
@@ -261,6 +312,7 @@ class HalfNumRule(Rule):
 
 class SubjectOrderRule(Rule):
     type="subject_order"
+    name="保持教学进度"
     text="{subjects}|学科要保持范围内各班周内教学进度一致"
     desc="为指定学科排课时，保证范围内所有班级的第n课时都上完，才可以排第(n+1)课时"
     args={"subjects":RuleArg("subjects","multi")}
@@ -279,6 +331,7 @@ class SubjectOrderRule(Rule):
 
 class EverydaySubjectRule(Rule):
     type="everyday_subject"
+    name="每天至少排"
     text="{subjects}|学科每天至少排一次课"
     desc="设置指定学科每天排一次课，一般设置主科每天排一次课"
     args={"subjects":RuleArg("subjects","multi")}
@@ -298,7 +351,9 @@ rule_types={
     "subject_order": SubjectOrderRule,
     "avoid_teacher": AvoidTeacherRule,
     "teacher_avoid_time": TeacherAvoidTimeRule,
-    "teacher_max_day": TeacherMaxDayRule
+    "teacher_max_day": TeacherMaxDayRule,
+    "teacher_max_continue": TeacherMaxContinueRule,
+    "continue_alias": ContinueAliasRule
 }
 
 def get_rule(**kwargs)->Rule:
@@ -319,6 +374,7 @@ def apply_rules():
         clas.half_subjects.clear()
         clas.order_subjects_scope.clear()
         clas.everyday_subjects.clear()
+        clas.continue_alias.clear()
         # continue_num 里每个学科都有默认值 0（解析课表时写入），不能清空，只能重置
         for subject in clas.continue_num:
             clas.continue_num[subject]=0
@@ -342,6 +398,8 @@ def apply_rules():
             elif isinstance(rule,SetContinueRule):
                 for subject in rule.subjects:
                     clas.continue_num[subject]=rule.number
+            elif isinstance(rule,ContinueAliasRule):
+                clas.continue_alias[rule.subjectA]=rule.subjectB
             elif isinstance(rule,SubjectOrderRule):
                 for subject in rule.subjects:
                     clas.order_subjects_scope[subject]=rule.scope

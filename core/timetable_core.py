@@ -442,6 +442,31 @@ def _check_rule_conflicts(classes:list[Class])->list[Conflict]:
                         continue
                     conflicts.append(Conflict("规则冲突",attach[0],attach[1],
                         f"规则冲突：{teacher} 老师每天最多排 {rule.number} 节课，但 {Time(day,1).to_str(True,False)} 排了 {periods} 节"))
+        elif isinstance(rule,TeacherMaxContinueRule):
+            in_scope=[clas for clas in rule.scope if clas in class_set]
+            if not in_scope:
+                continue  # 检查范围内没有该规则涉及的班级
+            for teacher in rule.teachers:
+                if teacher is None:  # 旧配置里可能残留已删除的老师
+                    continue
+                for day in range(1,6):
+                    periods,start=teacher.longest_continue(day)
+                    if periods<=rule.number:
+                        continue
+                    # 找一节该老师当天在范围内、且位于最长连续段中的课，把提示挂到具体位置上
+                    attach=None
+                    for lesson in range(start,start+periods):
+                        time=Time(day,lesson)
+                        for clas in in_scope:
+                            if any(teacher in clas.get_teachers(subject) for subject in clas.get_lessons(time)):
+                                attach=(clas,time)
+                                break
+                        if attach:
+                            break
+                    if attach is None:
+                        continue
+                    conflicts.append(Conflict("规则冲突",attach[0],attach[1],
+                        f"规则冲突：{teacher} 老师每天最多连堂 {rule.number} 节，但 {Time(day,1).to_str(True,False)} 连续上课 {periods} 节（从 {Time(day,start).to_str(True,True)} 开始）"))
         elif isinstance(rule,SubjectOrderRule):
             # 只比较已经排完的班级（还有课在暂存区的班级进度不完整，与调课检查的逻辑保持一致）
             scope=[clas for clas in rule.scope if not clas.left_subjects]

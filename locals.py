@@ -336,6 +336,40 @@ class Teacher:
         """
         return sum(1 for lesson in range(1,cfg.day_class_num+1) if self.is_busy(Time(day,lesson)))
 
+    def longest_continue(self,day:int,extra_lessons:set[int]|None=None,week:Literal["sin","dou","all"]="all",count_noon:bool|None=None)->tuple[int,int]:
+        """
+        统计教师在指定星期几的最长连续上课节数
+
+        :param extra_lessons: 尚未写入课表、但要按已占用计算的节次（生成时预判）
+        :param week: 单双周场景；all 时单周、双周分别统计并取最大值
+        :param count_noon: 是否把上午最后一节和下午第一节视为连续；None 时读取功能设置
+        :return: (最长连续节数, 连续段起始节次)，当天无课则返回 (0, 0)
+        """
+        if count_noon is None:
+            count_noon=cfg.count_noon_teacher_continue.value
+        extra_lessons=extra_lessons or set()
+        best=(0,0)
+        for scenario in (("sin","dou") if week=="all" else (week,)):
+            run=0
+            start=0
+            for lesson in range(1,cfg.day_class_num+1):
+                busy=self.is_busy(Time(day,lesson,scenario)) or lesson in extra_lessons
+                if not busy:
+                    run=0
+                    continue
+                if run==0 or (not count_noon and lesson==cfg.morning_class_num.value+1):
+                    run=1
+                    start=lesson
+                else:
+                    run+=1
+                if run>best[0]:
+                    best=(run,start)
+        return best
+
+    def max_continue_periods(self,day:int,extra_lessons:set[int]|None=None,week:Literal["sin","dou","all"]="all",count_noon:bool|None=None)->int:
+        """教师在指定星期几的最长连续上课节数"""
+        return self.longest_continue(day,extra_lessons,week,count_noon)[0]
+
     def check(self,time:Time,subject:Subject,failed_reasons:set|None=None,conflict_lessons:set|None=None)->bool:
         if not self.is_busy(time):
             return True
@@ -441,6 +475,7 @@ class Class:
         self.priority_subjects: dict[Time,list[Subject]]={}
         self.half_subjects: set[Subject]=set()
         self.continue_num: dict[Subject,int]={}
+        self.continue_alias: dict[Subject,Subject]={}
         self.set_lessons: dict[Time,Subject]={}
         self.order_subjects_scope: dict[Subject,list[Class]]={}
         self.everyday_subjects: set[Subject]=set()
@@ -557,13 +592,17 @@ class Class:
     def get_continue_times(self,subject:Subject) -> int:
         """
         获取本班某学科的连堂次数
+
+        “把 A 当作 B 统计连堂”规则会让本节与上一节的 A 学科都算作 B 学科
         """
+        match={subject}|{a for a,b in self.continue_alias.items() if b==subject}
         times=0
         for time,subjects in self.timetable.items():
-            if subjects!=[subject]:
+            if len(subjects)!=1 or subjects[0] not in match:
                 continue
             if time.lesson!=1 and (cfg.allow_noon_continuous.value or time.lesson!=cfg.morning_class_num.value+1):
-                if self.get_lessons(time.prev)==[subject]:
+                prev=self.get_lessons(time.prev)
+                if prev and len(prev)==1 and prev[0] in match:
                     times+=1
         return times
 
