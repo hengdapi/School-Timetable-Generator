@@ -22,7 +22,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QDropEvent,QDragMoveEvent,QDragEnterEvent,QPixmap,QPainter,QBrush,
-    QDrag
+    QDrag,QColor
 )
 from qfluentwidgets_pro.components.date_time.picker_base import SeparatorWidget
 from qfluentwidgets_pro.components.navigation import TopNavigationBar
@@ -30,6 +30,16 @@ from qfluentwidgets_pro.window.stacked_widget import StackedWidget
 
 from locals import *
 from style import *
+
+
+def _drag_background() -> QColor:
+    """拖拽预览图背景色，随明暗主题切换"""
+    return QColor(43, 43, 43) if isDarkTheme() else QColor(255, 255, 255)
+
+
+def _drag_text_color() -> QColor:
+    """拖拽预览图默认文字色，随明暗主题切换"""
+    return QColor(230, 230, 230) if isDarkTheme() else QColor(50, 50, 50)
 
 
 # =====================================================================
@@ -310,14 +320,14 @@ class TimeTableWidget(TableWidget):
             dpr=1.0
         pixmap=QPixmap(int(width*dpr),int(height*dpr))
         pixmap.setDevicePixelRatio(dpr)
-        pixmap.fill(Qt.white)
+        pixmap.fill(_drag_background())
         painter=QPainter(pixmap)
         painter.setRenderHint(QPainter.Antialiasing,True)
         painter.setRenderHint(QPainter.TextAntialiasing,True)
         if item is not None:
             # 字体与表格显示保持一致，避免默认字体过小导致的糊边
             painter.setFont(self.font())
-            painter.setPen(item.foreground().color() if item.foreground().style()!=Qt.NoBrush else Qt.black)
+            painter.setPen(item.foreground().color() if item.foreground().style()!=Qt.NoBrush else _drag_text_color())
             painter.drawText(0,0,width,height,Qt.AlignCenter,item.text())
         painter.end()
         return pixmap
@@ -335,11 +345,11 @@ class TimeTableWidget(TableWidget):
         pixmap.setDevicePixelRatio(dpr)
         pixmap.fill(Qt.transparent)
 
-        # 白色圆角卡片背景（与暂存区卡片视觉一致）
+        # 圆角卡片背景（与暂存区卡片视觉一致，随明暗主题切换）
         painter = QPainter(pixmap)
         painter.setRenderHint(QPainter.Antialiasing, True)
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QBrush(QColor(255, 255, 255, 255)))
+        painter.setBrush(QBrush(_drag_background()))
         painter.drawRoundedRect(0, 0, logical_w, logical_h, 8, 8)
         painter.end()
 
@@ -569,13 +579,13 @@ class DraggableLessonCard(CardWidget):
         painter.setRenderHint(QPainter.TextAntialiasing, True)
         painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
 
-        # 圆角卡片背景
-        painter.setBrush(QBrush(QColor(255, 255, 255, 255)))
+        # 圆角卡片背景（随明暗主题切换）
+        painter.setBrush(QBrush(_drag_background()))
         painter.setPen(Qt.NoPen)
         painter.drawRoundedRect(0, 0, logical_w, logical_h, 8, 8)
 
         # 文字（继承控件自身的字体，保证字号与视觉一致）
-        painter.setPen(QColor(50, 50, 50))
+        painter.setPen(_drag_text_color())
         font = self.font()
         if font.pointSize() > 0:
             font.setPointSize(max(9, font.pointSize()))

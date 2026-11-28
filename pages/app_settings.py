@@ -308,6 +308,8 @@ class AppSettings(QFrame):
             "将运行日志复制到剪贴板，便于在反馈中提供",
             self.about_group,
         )
+        # 普通 QPushButton 默认左右 padding 36px，比主按钮宽；收紧到与主按钮一致
+        self.copy_log_card.button.setStyleSheet("QPushButton{padding: 5px 12px 5px 12px;}")
         self.feedback_card = PrimaryPushSettingCard(
             "提供反馈",
             FluentIcon.FEEDBACK,
@@ -319,8 +321,8 @@ class AppSettings(QFrame):
         self.copy_log_card.clicked.connect(self.copy_log)
         self.about_group.addSettingCards([
             self.about_card,
-            self.feedback_card,
             self.copy_log_card,
+            self.feedback_card
         ])
         self.vBoxLayout.addWidget(self.about_group)
 
