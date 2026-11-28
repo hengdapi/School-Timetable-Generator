@@ -8,6 +8,8 @@ class Settings(QConfig):
     morning_class_num=RangeConfigItem("table_style","morning_class_num",4,RangeValidator(1,10),restart=True)
     afternoon_class_num=RangeConfigItem("table_style","afternoon_class_num",2,RangeValidator(1,10),restart=True)
     show_teachers=OptionsConfigItem("table_style","show_teachers",True,BoolValidator(),restart=True)
+    show_activities=OptionsConfigItem("table_style","show_activities",True,BoolValidator())
+    show_times=OptionsConfigItem("table_style","show_times",True,BoolValidator())
     text_font=ConfigItem("table_style","text_font","宋体",restart=True)
     text_size=ConfigItem("table_style","text_size",9,restart=True)
     school_name=ConfigItem("table_style","school_name","学校名称",restart=True)

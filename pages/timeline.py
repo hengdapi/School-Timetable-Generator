@@ -9,6 +9,9 @@
 支持：点击/左侧列表选中、拖拽整块移动、拖拽上下边缘调整时长、双击或右键
 （列表、时间轴均可）打开编辑菜单、滑杆缩放时间轴，并在存在交叉/非法时间时
 给出提示。
+
+在“表格样式”中关闭“显示活动信息”或“显示活动和课程时间”后，本页会隐藏
+对应的活动块 / 时间文字，并禁用相关编辑功能。
 """
 
 import logging
@@ -213,6 +216,8 @@ class TimelineCanvas(QWidget):
         self.scroll_area = None
         self._hover: TimeBlock | None = None
         self._drag = None
+        self.show_times = True       # 是否在时间块上显示起止时间
+        self.time_editable = True    # 是否允许拖动 / 双击编辑时间
         self.setMouseTracking(True)
         self.setMinimumWidth(320)
         self._update_height()
@@ -269,6 +274,14 @@ class TimelineCanvas(QWidget):
 
     def select(self, block):
         self.selected = block
+        self.update()
+
+    def set_display_options(self, show_times: bool, time_editable: bool):
+        """设置是否显示时间文字、是否允许编辑时间"""
+        self.show_times = show_times
+        self.time_editable = time_editable
+        self._drag = None
+        self.setCursor(Qt.ArrowCursor)
         self.update()
 
     def scroll_to(self, block: TimeBlock):
@@ -328,6 +341,13 @@ class TimelineCanvas(QWidget):
         time_text = f"{format_clock(block.start)} - {format_clock(block.end)}（{block.duration}分钟）"
         text_rect = rect.adjusted(14, 2, -10, -2)
 
+        if not self.show_times:
+            # 关闭时间显示时只画名称
+            painter.setFont(name_font)
+            painter.setPen(QColor(45, 45, 45))
+            painter.drawText(text_rect, Qt.AlignLeft | Qt.AlignVCenter, block.name)
+            return
+
         if rect.height() < 24:
             # 块太矮，只画名称
             painter.setFont(name_font)
@@ -371,6 +391,10 @@ class TimelineCanvas(QWidget):
             self.select(None)
             self.blockClicked.emit(None)
             return
+        self.select(block)
+        self.blockClicked.emit(block)
+        if not self.time_editable:
+            return
         rect = self.block_rect(block)
         if pos.y() - rect.top() <= 6:
             mode = "top"
@@ -386,13 +410,17 @@ class TimelineCanvas(QWidget):
             "end": block.end,
             "moved": False,
         }
-        self.select(block)
-        self.blockClicked.emit(block)
 
     def mouseMoveEvent(self, event):
         pos = event.position().toPoint()
         if self._drag is not None:
             self._apply_drag(pos)
+            return
+        if not self.time_editable:
+            if self._hover is not None:
+                self._hover = None
+                self.update()
+            self.setCursor(Qt.ArrowCursor)
             return
         block = self.block_at(pos)
         if block is not self._hover:
@@ -418,6 +446,8 @@ class TimelineCanvas(QWidget):
     def mouseDoubleClickEvent(self, event):
         if event.button() != Qt.LeftButton:
             return super().mouseDoubleClickEvent(event)
+        if not self.time_editable:
+            return
         block = self.block_at(event.position().toPoint())
         if block is not None:
             self.blockDoubleClicked.emit(block)
@@ -478,6 +508,11 @@ class TimelineEditor(QWidget):
         # 冲突提示横幅
         self.banner = WarningBanner(self)
         main_layout.addWidget(self.banner)
+        # 功能被“表格样式”中的开关关闭时的提示
+        self.hint_label = BodyLabel()
+        self.hint_label.setWordWrap(True)
+        self.hint_label.setVisible(False)
+        main_layout.addWidget(self.hint_label)
         main_layout.addSpacing(10)
 
         # 主体：左侧列表 + 右侧时间轴
@@ -549,8 +584,11 @@ class TimelineEditor(QWidget):
         bottom = QHBoxLayout()
         bottom.setSpacing(10)
         right_layout.addLayout(bottom)
+        self.legend_items = {}
         for kind in (KIND_LESSON, KIND_ACTIVITY):
-            bottom.addWidget(self._make_legend_item(kind))
+            legend_item = self._make_legend_item(kind)
+            self.legend_items[kind] = legend_item
+            bottom.addWidget(legend_item)
         bottom.addStretch(1)
         self.zoom_label = BodyLabel("100%")
         bottom.addWidget(self.zoom_label)
@@ -561,7 +599,7 @@ class TimelineEditor(QWidget):
         self.zoom_slider.valueChanged.connect(self.on_zoom_changed)
         bottom.addWidget(self.zoom_slider)
 
-        self.reload()
+        self.apply_display_settings()
 
     # ---------------------------------------------------------------
     # 构建与刷新
@@ -595,6 +633,10 @@ class TimelineEditor(QWidget):
                 end_minutes = start_minutes + default_duration
             blocks.append(TimeBlock(KIND_LESSON, key, Time(1, lesson).to_str(False, True),
                                     start_minutes, end_minutes))
+        # 关闭“显示活动信息”后不再显示与编辑活动
+        if not self.show_activities:
+            blocks.sort(key=lambda block: (block.start, block.end))
+            return blocks
         for name, (start, end) in cfg.activity_info.value.items():
             start_minutes = start[0] * 60 + start[1]
             end_minutes = end[0] * 60 + end[1]
@@ -616,6 +658,36 @@ class TimelineEditor(QWidget):
         high = min(24 * 60, ((high + 59) // 60) * 60)
         return low, high
 
+    def apply_display_settings(self):
+        """
+        按“表格样式”中的开关同步本页功能：
+
+        - 关闭“显示活动信息”：不显示活动块，禁用新建 / 删除 / 编辑活动
+        - 关闭“显示活动和课程时间”：不显示时间文字，禁用拖动、双击编辑时间等操作
+        """
+        self.show_activities = cfg.show_activities.value
+        self.show_times = cfg.show_times.value
+
+        self.add_activity_button.setEnabled(self.show_activities)
+        self.add_activity_button.setToolTip(
+            "" if self.show_activities else "已在“表格样式”中关闭“显示活动信息”"
+        )
+        self.legend_items[KIND_ACTIVITY].setVisible(self.show_activities)
+
+        self.duration_card.setEnabled(self.show_times)
+        self.range_card.setEnabled(self.show_times)
+        self.canvas.set_display_options(self.show_times, self.show_times)
+
+        messages = []
+        if not self.show_activities:
+            messages.append("“显示活动信息”已关闭：活动不会出现在课程表中，本页的活动相关功能已禁用。")
+        if not self.show_times:
+            messages.append("“显示活动和课程时间”已关闭：课程表中不再显示起止时间，本页的时间显示与编辑功能已禁用。")
+        self.hint_label.setText("\n".join(messages))
+        self.hint_label.setVisible(bool(messages))
+
+        self.reload()
+
     def reload(self):
         try:
             self.blocks = self.build_blocks()
@@ -633,6 +705,12 @@ class TimelineEditor(QWidget):
         self.canvas.blocks = self.blocks
         self.canvas.update()
 
+    def _block_text(self, block: TimeBlock) -> str:
+        """列表项文字：关闭时间显示时只显示名称"""
+        if not self.show_times:
+            return block.name
+        return f"{block.name}\n{format_clock(block.start)} - {format_clock(block.end)}"
+
     def refresh_list(self):
         self.sort_blocks()
         # 先记下滚动位置，刷新后恢复，避免每次改动都跳回列表顶部
@@ -644,12 +722,12 @@ class TimelineEditor(QWidget):
                 # 数量没变时就地更新文本，不做整体重建（重建会清空滚动位置）
                 for row, block in enumerate(self.blocks):
                     item = self.block_list.item(row)
-                    item.setText(f"{block.name}\n{format_clock(block.start)} - {format_clock(block.end)}")
+                    item.setText(self._block_text(block))
                     item.setData(Qt.UserRole, block)
             else:
                 self.block_list.clear()
                 for block in self.blocks:
-                    item = QListWidgetItem(f"{block.name}\n{format_clock(block.start)} - {format_clock(block.end)}")
+                    item = QListWidgetItem(self._block_text(block))
                     item.setData(Qt.UserRole, block)
                     self.block_list.addItem(item)
             # 排序后选中项的行号可能变化，重新对齐
@@ -667,7 +745,7 @@ class TimelineEditor(QWidget):
     # ---------------------------------------------------------------
     def showEvent(self, event):
         super().showEvent(event)
-        self.reload()
+        self.apply_display_settings()
 
     def on_list_selection(self, current, previous=None):
         if self._list_lock or current is None:
@@ -676,7 +754,7 @@ class TimelineEditor(QWidget):
         if isinstance(block, TimeBlock):
             self.canvas.select(block)
             self.canvas.scroll_to(block)
-            self.del_block_button.setEnabled(block.kind == KIND_ACTIVITY)
+            self.del_block_button.setEnabled(block.kind == KIND_ACTIVITY and self.show_activities)
 
     def on_canvas_selection(self, block):
         self._list_lock = True
@@ -691,7 +769,7 @@ class TimelineEditor(QWidget):
                         break
         finally:
             self._list_lock = False
-        self.del_block_button.setEnabled(block is not None and block.kind == KIND_ACTIVITY)
+        self.del_block_button.setEnabled(block is not None and block.kind == KIND_ACTIVITY and self.show_activities)
 
     def on_item_double_clicked(self, item):
         """双击左侧列表项直接编辑"""
@@ -721,21 +799,24 @@ class TimelineEditor(QWidget):
         if block is not None:
             edit_action = Action(FluentIcon.EDIT, "编辑时间")
             edit_action.triggered.connect(lambda: self.edit_block(block))
+            edit_action.setEnabled(self.show_times)
             menu.addAction(edit_action)
 
             delete_action = Action(FluentIcon.DELETE, "删除")
             delete_action.setShortcut(QKeySequence(QKeySequence.Delete))
             delete_action.triggered.connect(self.delete_selected)
-            delete_action.setEnabled(block.kind == KIND_ACTIVITY)
+            delete_action.setEnabled(block.kind == KIND_ACTIVITY and self.show_activities)
             menu.addAction(delete_action)
 
             copy_action = Action(FluentIcon.COPY, "以此为模板新建活动")
             copy_action.triggered.connect(lambda: self.duplicate_block(block))
+            copy_action.setEnabled(self.show_activities)
             menu.addAction(copy_action)
             menu.addSeparator()
 
         add_action = Action(FluentIcon.ADD, "新建活动")
         add_action.triggered.connect(self.add_activity)
+        add_action.setEnabled(self.show_activities)
         menu.addAction(add_action)
         menu.exec(global_pos, aniType=MenuAnimationType.DROP_DOWN)
 
@@ -766,6 +847,9 @@ class TimelineEditor(QWidget):
             cfg.activity_info.value[block.key] = value
 
     def edit_block(self, block: TimeBlock):
+        if not self.show_times:
+            Toast.info("已关闭“显示活动和课程时间”","请先在“表格样式”中开启后再编辑时间",parent=self,duration=3000)
+            return
         try:
             msgbox = BlockEditMsgbox(block, self.window())
             if not msgbox.exec():
@@ -805,6 +889,9 @@ class TimelineEditor(QWidget):
         return min(last_end, 24 * 60 - duration)
 
     def add_activity(self):
+        if not self.show_activities:
+            Toast.info("已关闭“显示活动信息”","请先在“表格样式”中开启后再新建活动",parent=self,duration=3000)
+            return None
         try:
             index = 1
             name = "新活动1"
@@ -833,6 +920,9 @@ class TimelineEditor(QWidget):
 
     def duplicate_block(self, block: TimeBlock):
         """以某个时间块的时长为模板新建一个活动"""
+        if not self.show_activities:
+            Toast.info("已关闭“显示活动信息”","请先在“表格样式”中开启后再新建活动",parent=self,duration=3000)
+            return
         try:
             base = f"{block.name}副本"
             name = base
@@ -865,6 +955,8 @@ class TimelineEditor(QWidget):
         self.delete_selected()
 
     def delete_selected(self):
+        if not self.show_activities:
+            return
         block = self.canvas.selected
         if block is None:
             return
@@ -881,9 +973,13 @@ class TimelineEditor(QWidget):
     # 顶部卡片
     # ---------------------------------------------------------------
     def set_default_duration(self):
+        if not self.show_times:
+            return
         DefaultDurationMsgbox(self.window()).exec()
 
     def set_timeline_range(self):
+        if not self.show_times:
+            return
         if TimelineRangeMsgbox(self.window()).exec():
             self.canvas.refresh_range(*self.compute_range())
 

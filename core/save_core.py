@@ -5,12 +5,14 @@ from locals import *
 from openpyxl import Workbook
 from openpyxl.styles import Font,Alignment,Border,Side,PatternFill
 from core.cses_core import export_cses_all, export_cses_all_v1
-import os,time
+import copy,os,time
 
 black_side = Side(border_style="thin", color="000000")
 border = Border(left=black_side, right=black_side, top=black_side, bottom=black_side)
-# 与基准方案有差异的单元格用黄色填充
+# 与基准方案有差异的单元格用不同颜色填充：暂时调课黄、永久调课橙、代课绿
 diff_fill = PatternFill(fill_type="solid", start_color="FFFF00", end_color="FFFF00")
+permanent_fill = PatternFill(fill_type="solid", start_color="FFC000", end_color="FFC000")
+substitute_fill = PatternFill(fill_type="solid", start_color="92D050", end_color="92D050")
 
 center_align=Alignment(wrap_text=True,horizontal="center",vertical="center")
 title_font=Font(cfg.text_font.value,cfg.text_size.value+6)
@@ -26,24 +28,45 @@ morning_activity_num=afternoon_activity_num=0
 morning_class_num=cfg.morning_class_num.value
 afternoon_class_num=cfg.afternoon_class_num.value
 lesson_num=morning_class_num+afternoon_class_num
-activity_num=len(cfg.activity_info.value)
-activity_names=list(cfg.activity_info.value.keys())
-activity_names.sort(key=lambda activity: cfg.activity_info.value[activity][0])
-for activity in activity_names:
-    activity_start_time=cfg.activity_info.value[activity][0]
-    f=0
-    for lesson,(lesson_start_time,_) in cfg.lessons_time.value.items():
-        if activity_start_time<lesson_start_time:
-            if int(lesson)<=morning_class_num:
-                morning_activity_num+=1
-            else:
-                afternoon_activity_num+=1
-            activities[activity]=int(lesson)
-            f=1
-            break
-    if not f:
-        last_activities.append(activity)
-last_activities.sort(key=lambda activity: cfg.activity_info.value[activity][0])
+activity_num=0
+
+def refresh_activity_layout():
+    """按当前配置计算活动在导出表格中的分布；关闭“显示活动信息”后不再导出活动"""
+    global activity_num,morning_activity_num,afternoon_activity_num
+    activities.clear()
+    last_activities.clear()
+    morning_activity_num=afternoon_activity_num=0
+    if not cfg.show_activities.value:
+        activity_num=0
+        return
+    activity_num=len(cfg.activity_info.value)
+    activity_names=list(cfg.activity_info.value.keys())
+    activity_names.sort(key=lambda activity: cfg.activity_info.value[activity][0])
+    for activity in activity_names:
+        activity_start_time=cfg.activity_info.value[activity][0]
+        f=0
+        for lesson,(lesson_start_time,_) in cfg.lessons_time.value.items():
+            if activity_start_time<lesson_start_time:
+                if int(lesson)<=morning_class_num:
+                    morning_activity_num+=1
+                else:
+                    afternoon_activity_num+=1
+                activities[activity]=int(lesson)
+                f=1
+                break
+        if not f:
+            last_activities.append(activity)
+    last_activities.sort(key=lambda activity: cfg.activity_info.value[activity][0])
+
+def lesson_time_text(lesson:int)->str:
+    """某节次的起止时间文字，如 08:00~08:45"""
+    start,end=cfg.lessons_time.value[str(lesson)]
+    return "%02d:%02d~%02d:%02d"%(start[0],start[1],end[0],end[1])
+
+def activity_time_text(activity:str)->str:
+    """某活动的起止时间文字，如 09:30~09:50"""
+    start,end=cfg.activity_info.value[activity]
+    return "%02d:%02d~%02d:%02d"%(start[0],start[1],end[0],end[1])
 
 teachers:dict[str,set[str]]={}
 for grade in grades:
@@ -75,6 +98,16 @@ class Baseline:
         """当前班级在 time 的课程是否与基准方案不同"""
         current=[subject.name for subject in subjects or []]
         return self.plan.get(class_name,{}).get(str(time),[])!=current
+
+    def cell_fill(self,class_name:str,time:Time,subjects:list|None):
+        """该单元格需要填充的颜色；返回 None 表示不填充"""
+        if self.class_changed(class_name,time,subjects):
+            return diff_fill
+        return None
+
+    def cell_suffix(self,class_name:str,time:Time)->str:
+        """单元格文字需要追加的内容（普通对比模式不追加）"""
+        return ""
 
     @property
     def teacher_timetables(self)->dict[str,dict]:
@@ -115,7 +148,38 @@ class Baseline:
         """该老师在基准方案下的课表数据帧（格式与当前课表一致，便于逐格比较）"""
         return teacher_timetable_dataframe(self.teacher_timetables.get(teacher_name,{}))
 
+class TempBaseline(Baseline):
+    """临时课表的导出基准：差异按调课类型标橙/黄，代课格标绿并追加“XXX代”"""
+
+    def __init__(self,plan:dict,changes:dict|None=None,substitutions:dict|None=None):
+        # 导出在子线程进行，配置数据在主线程还可能被修改，这里先深拷贝
+        super().__init__(copy.deepcopy(plan))
+        self.changes=dict(changes or {})  # {(班级,时间): "temp" | "permanent"}
+        self.substitutions={key:dict(value) for key,value in (substitutions or {}).items()}
+
+    def cell_fill(self,class_name:str,time:Time,subjects:list|None):
+        if self.substitutions.get((class_name,str(time))):
+            return substitute_fill
+        if self.class_changed(class_name,time,subjects):
+            return permanent_fill if self.changes.get((class_name,str(time)))=="permanent" else diff_fill
+        return None
+
+    def cell_suffix(self,class_name:str,time:Time)->str:
+        substitution=self.substitutions.get((class_name,str(time)))
+        if not substitution:
+            return ""
+        lines=[]
+        if substitution.get("all"):
+            lines.append(f"{substitution['all']}代")
+        for week,label in (("sin","【单】"),("dou","【双】")):
+            if substitution.get(week):
+                lines.append(f"{label}{substitution[week]}代")
+        return "\n"+"\n".join(lines) if lines else ""
+
+
 def save_grades_timetable(filename:str,ext:str,baseline:Baseline|None=None):
+    refresh_activity_layout()
+    show_times=cfg.show_times.value
     wb=Workbook()
     wb.remove(wb.active)
     for grade in grades:
@@ -142,9 +206,13 @@ def save_grades_timetable(filename:str,ext:str,baseline:Baseline|None=None):
 
             for lesson in range(1,lesson_num+1):
                 ws.cell(start_row+2+lesson,2).border=border
-                ws.cell(start_row+2+lesson,2).value=f"{lesson}节\n%02d:%02d~%02d:%02d"%(cfg.lessons_time.value[str(lesson)][0][0],cfg.lessons_time.value[str(lesson)][0][1],cfg.lessons_time.value[str(lesson)][1][0],cfg.lessons_time.value[str(lesson)][1][1])
+                lesson_label=f"{lesson}节"
+                if show_times:
+                    lesson_label+=f"\n{lesson_time_text(lesson)}"
+                ws.cell(start_row+2+lesson,2).value=lesson_label
 
-            timetable=lesson_info.classes[class_name].timetable_dataframe
+            clas=lesson_info.classes[class_name]
+            timetable=clas.timetable_dataframe
             for day in range(1,6):
                 col=day+2
                 for lesson in range(1,lesson_num+1):
@@ -152,10 +220,13 @@ def save_grades_timetable(filename:str,ext:str,baseline:Baseline|None=None):
                     time=Time(day,lesson)
                     subject_name=timetable.loc[time.to_str(False,True),time.to_str(True,False)]
                     cell=ws.cell(row,col)
-                    cell.value=subject_name
+                    suffix=baseline.cell_suffix(class_name,time) if baseline else ""
+                    cell.value=f"{subject_name}{suffix}" if suffix else subject_name
                     cell.border=border
-                    if baseline and baseline.class_changed(class_name,time,lesson_info.classes[class_name].get_lessons(time)):
-                        cell.fill=diff_fill
+                    if baseline:
+                        fill=baseline.cell_fill(class_name,time,clas.get_lessons(time))
+                        if fill:
+                            cell.fill=fill
 
             activity_row=0
             for activity in list(activities.keys())+last_activities:
@@ -165,7 +236,7 @@ def save_grades_timetable(filename:str,ext:str,baseline:Baseline|None=None):
                     lesson=lesson_num+1
                 curr_row=start_row+2+lesson+activity_row
                 ws.insert_rows(curr_row)
-                ws.cell(curr_row,2).value=activity+" %02d:%02d~%02d:%02d"%(cfg.activity_info.value[activity][0][0],cfg.activity_info.value[activity][0][1],cfg.activity_info.value[activity][1][0],cfg.activity_info.value[activity][1][1])
+                ws.cell(curr_row,2).value=activity+(f" {activity_time_text(activity)}" if show_times else "")
                 ws.cell(curr_row,2).border=border
                 ws.row_dimensions[curr_row].height=activity_row_height
                 ws.merge_cells(start_row=curr_row,start_column=2,end_row=curr_row,end_column=7)
@@ -191,6 +262,8 @@ def save_grades_timetable(filename:str,ext:str,baseline:Baseline|None=None):
     logging.info("导出 各班课表（年级） 成功")
 
 def save_total_grades_timetable(filename:str,ext:str,baseline:Baseline|None=None):
+    refresh_activity_layout()
+    show_times=cfg.show_times.value
     font=Font(cfg.text_font.value,cfg.text_size.value+4)
     total_column=2+(lesson_num+activity_num)*5
     wb=Workbook()
@@ -205,11 +278,14 @@ def save_total_grades_timetable(filename:str,ext:str,baseline:Baseline|None=None
     ws["A2"].font=title_font
     ws.merge_cells(start_row=2,start_column=1,end_row=2,end_column=total_column)
 
-    ws["A3"].value="班级\n节次\n时间"
-    ws.merge_cells("A3:B6")
+    ws["A3"].value="班级\n节次\n时间" if show_times else "班级\n节次"
+    # 不显示时间时省掉时间行，表头与数据行整体上移一行
+    header_last_row=6 if show_times else 5
+    first_row=7 if show_times else 6
+    ws.merge_cells(start_row=3,start_column=1,end_row=header_last_row,end_column=2)
 
     for day in range(1,6):
-        start_row=7
+        start_row=first_row
         start_column=(day-1)*(lesson_num+activity_num)+3
         for grade in grades:
             classes=cfg.grades_info.value[grade]
@@ -225,13 +301,17 @@ def save_total_grades_timetable(filename:str,ext:str,baseline:Baseline|None=None
                 for lesson in range(1,lesson_num+activity_num+1):
                     if lesson<=lesson_num:
                         ws.cell(5,start_column+lesson-1).value=f"{lesson}节"
-                        ws.cell(6,start_column+lesson-1).value="%02d:%02d~%02d:%02d"%(cfg.lessons_time.value[str(lesson)][0][0],cfg.lessons_time.value[str(lesson)][0][1],cfg.lessons_time.value[str(lesson)][1][0],cfg.lessons_time.value[str(lesson)][1][1])
+                        if show_times:
+                            ws.cell(6,start_column+lesson-1).value=lesson_time_text(lesson)
                         time=Time(day,lesson)
                         subject_name=timetable.loc[time.to_str(False,True),time.to_str(True,False)]
                         cell=ws.cell(start_row+i,start_column+lesson-1)
-                        cell.value=subject_name
-                        if baseline and baseline.class_changed(class_name,time,clas.get_lessons(time)):
-                            cell.fill=diff_fill
+                        suffix=baseline.cell_suffix(class_name,time) if baseline else ""
+                        cell.value=f"{subject_name}{suffix}" if suffix else subject_name
+                        if baseline:
+                            fill=baseline.cell_fill(class_name,time,clas.get_lessons(time))
+                            if fill:
+                                cell.fill=fill
                     ws.column_dimensions[column_letter(start_column+lesson-1)].width=cfg.text_size.value+5
             start_row+=len(classes)
 
@@ -243,11 +323,12 @@ def save_total_grades_timetable(filename:str,ext:str,baseline:Baseline|None=None
                 lesson=lesson_num+1
             curr_column=start_column+lesson+activity_column-1
             ws.insert_cols(curr_column)
-            ws.cell(5,curr_column).value="%02d:%02d~%02d:%02d"%(cfg.activity_info.value[activity][0][0],cfg.activity_info.value[activity][0][1],cfg.activity_info.value[activity][1][0],cfg.activity_info.value[activity][1][1])
-            ws.merge_cells(start_row=5,start_column=curr_column,end_row=6,end_column=curr_column)
+            if show_times:
+                ws.cell(5,curr_column).value=activity_time_text(activity)
+                ws.merge_cells(start_row=5,start_column=curr_column,end_row=6,end_column=curr_column)
 
-            ws.cell(7,curr_column).value=activity
-            ws.merge_cells(start_row=7,start_column=curr_column,end_row=6+len(lesson_info.classes),end_column=curr_column)
+            ws.cell(first_row,curr_column).value=activity
+            ws.merge_cells(start_row=first_row,start_column=curr_column,end_row=first_row-1+len(lesson_info.classes),end_column=curr_column)
             activity_column+=1
 
         ws.cell(3,start_column).value=days[day]
@@ -271,6 +352,8 @@ def save_total_grades_timetable(filename:str,ext:str,baseline:Baseline|None=None
     logging.info("导出 班级总表（横） 成功")
 
 def save_teachers_timetable(filename:str,ext:str,baseline:Baseline|None=None):
+    refresh_activity_layout()
+    show_times=cfg.show_times.value
     wb=Workbook()
     wb.remove(wb.active)
     for grade in grades:
@@ -298,7 +381,10 @@ def save_teachers_timetable(filename:str,ext:str,baseline:Baseline|None=None):
 
             for lesson in range(1,lesson_num+1):
                 ws.cell(start_row+2+lesson,2).border=border
-                ws.cell(start_row+2+lesson,2).value=f"{lesson}节\n%02d:%02d~%02d:%02d"%(cfg.lessons_time.value[str(lesson)][0][0],cfg.lessons_time.value[str(lesson)][0][1],cfg.lessons_time.value[str(lesson)][1][0],cfg.lessons_time.value[str(lesson)][1][1])
+                lesson_label=f"{lesson}节"
+                if show_times:
+                    lesson_label+=f"\n{lesson_time_text(lesson)}"
+                ws.cell(start_row+2+lesson,2).value=lesson_label
 
             timetable=teacher.timetable_dataframe
             plan_timetable=baseline.teacher_dataframe(teacher_name) if baseline else None
@@ -322,7 +408,7 @@ def save_teachers_timetable(filename:str,ext:str,baseline:Baseline|None=None):
                     lesson=lesson_num+1
                 curr_row=start_row+2+lesson+activity_row
                 ws.insert_rows(curr_row)
-                ws.cell(curr_row,2).value=activity+" %02d:%02d~%02d:%02d"%(cfg.activity_info.value[activity][0][0],cfg.activity_info.value[activity][0][1],cfg.activity_info.value[activity][1][0],cfg.activity_info.value[activity][1][1])
+                ws.cell(curr_row,2).value=activity+(f" {activity_time_text(activity)}" if show_times else "")
                 ws.cell(curr_row,2).border=border
                 ws.row_dimensions[curr_row].height=activity_row_height
                 ws.merge_cells(start_row=curr_row,start_column=2,end_row=curr_row,end_column=7)
@@ -348,6 +434,8 @@ def save_teachers_timetable(filename:str,ext:str,baseline:Baseline|None=None):
     logging.info("导出 教师课表（年级） 成功")
 
 def save_total_teachers_timetable(filename:str,ext:str,baseline:Baseline|None=None):
+    refresh_activity_layout()
+    show_times=cfg.show_times.value
     font=Font(cfg.text_font.value,cfg.text_size.value+4)
     total_column=1+(lesson_num+activity_num)*5
     wb=Workbook()
@@ -362,11 +450,14 @@ def save_total_teachers_timetable(filename:str,ext:str,baseline:Baseline|None=No
     ws["A2"].font=title_font
     ws.merge_cells(start_row=2,start_column=1,end_row=2,end_column=total_column)
 
-    ws["A3"].value="教师\n节次\n时间"
-    ws.merge_cells("A3:A6")
+    ws["A3"].value="教师\n节次\n时间" if show_times else "教师\n节次"
+    # 不显示时间时省掉时间行，表头与数据行整体上移一行
+    header_last_row=6 if show_times else 5
+    first_row=7 if show_times else 6
+    ws.merge_cells(start_row=3,start_column=1,end_row=header_last_row,end_column=1)
 
     for day in range(1,6):
-        start_row=7
+        start_row=first_row
         start_column=(day-1)*(lesson_num+activity_num)+2
         teachers=lesson_info.teacher_lst
         for i in range(len(teachers)):
@@ -378,7 +469,8 @@ def save_total_teachers_timetable(filename:str,ext:str,baseline:Baseline|None=No
             for lesson in range(1,lesson_num+activity_num+1):
                 if lesson<=lesson_num:
                     ws.cell(5,start_column+lesson-1).value=f"{lesson}节"
-                    ws.cell(6,start_column+lesson-1).value="%02d:%02d~%02d:%02d"%(cfg.lessons_time.value[str(lesson)][0][0],cfg.lessons_time.value[str(lesson)][0][1],cfg.lessons_time.value[str(lesson)][1][0],cfg.lessons_time.value[str(lesson)][1][1])
+                    if show_times:
+                        ws.cell(6,start_column+lesson-1).value=lesson_time_text(lesson)
                     time=Time(day,lesson)
                     subject_name=timetable.loc[time.to_str(False,True),time.to_str(True,False)]
                     cell=ws.cell(start_row+i,start_column+lesson-1)
@@ -396,11 +488,12 @@ def save_total_teachers_timetable(filename:str,ext:str,baseline:Baseline|None=No
                 lesson=lesson_num+1
             curr_column=start_column+lesson+activity_column-1
             ws.insert_cols(curr_column)
-            ws.cell(5,curr_column).value="%02d:%02d~%02d:%02d"%(cfg.activity_info.value[activity][0][0],cfg.activity_info.value[activity][0][1],cfg.activity_info.value[activity][1][0],cfg.activity_info.value[activity][1][1])
-            ws.merge_cells(start_row=5,start_column=curr_column,end_row=6,end_column=curr_column)
+            if show_times:
+                ws.cell(5,curr_column).value=activity_time_text(activity)
+                ws.merge_cells(start_row=5,start_column=curr_column,end_row=6,end_column=curr_column)
 
-            ws.cell(7,curr_column).value=activity
-            ws.merge_cells(start_row=7,start_column=curr_column,end_row=6+len(lesson_info.teachers),end_column=curr_column)
+            ws.cell(first_row,curr_column).value=activity
+            ws.merge_cells(start_row=first_row,start_column=curr_column,end_row=first_row-1+len(lesson_info.teachers),end_column=curr_column)
             activity_column+=1
 
         ws.cell(3,start_column).value=days[day]

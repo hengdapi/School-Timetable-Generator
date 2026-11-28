@@ -345,3 +345,83 @@ class CheckConflictMsgbox(MessageBoxBase):
             return False
         self.selected_conflict=item.data(0,Qt.UserRole)
         return True
+
+class SubstituteLessonMsgbox(MessageBoxBase):
+    """临时课表中为某节课设置代课老师"""
+
+    def __init__(self,clas:Class,time:Time,subjects:list[Subject],existing:dict|None=None,parent=None):
+        """
+        :param clas: 班级
+        :param time: 节次时间（整周）
+        :param subjects: 该位置的课程（单双周时有两门）
+        :param existing: 已有的代课记录 {"all"|"sin"|"dou": 老师名}
+        """
+        super().__init__(parent=parent)
+        self.clas=clas
+        self.subjects=subjects
+        self.existing=dict(existing or {})
+        self.week=None          # 结果：代课的节次 "all"|"sin"|"dou"
+        self.teacher_name=""    # 结果：代课老师
+        self.remove=False       # 结果：是否取消代课
+
+        subheader("设置代课",self,self.viewLayout)
+        write(f"{clas}　{time}",self,self.viewLayout,0)
+        self.week_combo=None
+        if len(subjects)>=2:
+            write("该位置有单双周两门课，请选择要代课的节次：",self,self.viewLayout,0)
+            self.week_combo=ComboBox()
+            self.week_combo.addItems([f"单周：{subjects[0]}",f"双周：{subjects[1]}"])
+            self.week_combo.currentIndexChanged.connect(self.sync_teacher)
+            add_widget(self.week_combo,self.viewLayout)
+        elif subjects:
+            write(f"课程：{subjects[0]}",self,self.viewLayout,0)
+        self.weeks=["sin","dou"] if self.week_combo else ["all"]
+
+        write("选择或输入代课老师：",self,self.viewLayout,0)
+        self.teacher_combo=EditableComboBox()
+        self.teacher_combo.addItems(lesson_info.teacher_names)
+        self.teacher_combo.setMaximumWidth(400)
+        add_widget(self.teacher_combo,self.viewLayout)
+        self.sync_teacher()
+
+        self.yesButton.setText("确定")
+        if self.existing:
+            self.remove_button=PushButton("取消代课")
+            self.remove_button.setIcon(FluentIcon.DELETE)
+            self.remove_button.clicked.connect(self.cancel_substitute)
+            self.buttonLayout.insertWidget(1,self.remove_button)
+
+    def current_week(self)->str:
+        return self.weeks[self.week_combo.currentIndex()] if self.week_combo else "all"
+
+    def sync_teacher(self):
+        """切换单双周时，按该节次已有的代课记录或默认值填充老师名"""
+        week=self.current_week()
+        if week in self.existing:
+            self.teacher_combo.setText(self.existing[week])
+            return
+        index=self.weeks.index(week)
+        subject=self.subjects[index] if index<len(self.subjects) else None
+        origin={teacher.name for teacher in self.clas.get_teachers(subject)} if subject else set()
+        for name in lesson_info.teacher_names:
+            if name not in origin:
+                self.teacher_combo.setText(name)
+                return
+        if lesson_info.teacher_names:
+            self.teacher_combo.setText(lesson_info.teacher_names[0])
+        else:
+            self.teacher_combo.setText("")
+
+    def cancel_substitute(self):
+        """取消该位置的代课记录"""
+        self.remove=True
+        self.accept()
+
+    def validate(self) -> bool:
+        teacher_name=self.teacher_combo.text().strip()
+        if not teacher_name:
+            Toast.error("请选择或输入代课老师","",duration=-1,parent=self)
+            return False
+        self.week=self.current_week()
+        self.teacher_name=teacher_name
+        return True

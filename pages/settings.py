@@ -437,6 +437,9 @@ class Settings(PagedPage):
             for other_name,other_start,other_end,other_span in lessons[idx+1:]:
                 if start_minutes<other_end and other_start<end_minutes:
                     lesson_messages.append(f"{name}（{span}）与{other_name}（{other_span}）时间交叉")
+        # 关闭“显示活动信息”后活动不参与导出，也不再校验活动时间
+        if not cfg.show_activities.value:
+            return self.limit_warning_messages(lesson_messages),[]
         # 活动自身的起止时间
         activities=[]
         for activity,(start,end) in cfg.activity_info.value.items():
@@ -483,8 +486,17 @@ class Settings(PagedPage):
             self.time_banner.hide_warning()
             self.sort_activities()
 
+    def on_display_settings_changed(self):
+        """“表格样式”中切换活动/时间显示后，同步刷新活动时间页与冲突提示"""
+        editor=getattr(self,"timeline_editor",None)
+        if editor is not None:
+            editor.apply_display_settings()
+        self.refresh_time_warnings()
+
     def sort_activities(self):
         """时间全部合法时，按开始时间（相同则按结束时间）为活动排序"""
+        if not cfg.show_activities.value:
+            return
         activities=sorted(
             cfg.activity_info.value.items(),
             key=lambda item:(item[1][0][0]*60+item[1][0][1],item[1][1][0]*60+item[1][1][1])
@@ -528,11 +540,11 @@ class Settings(PagedPage):
             self.time_banner=None
 
             self.add_page("time",FluentIcon.DATE_TIME,"课程数量",self.build_time_page())
-            self.add_page("timeline",FluentIcon.CALENDAR,"活动时间",self.build_timeline_page())
+            self.add_page("style",FluentIcon.FONT,"表格样式",self.build_style_page())
             self.add_page("rule",FluentIcon.EDUCATION,"排课规则",self.build_rule_page())
             self.add_page("merge",FluentIcon.BOOK_SHELF,"并课设置",self.build_merge_page())
             self.add_page("feature",FluentIcon.DEVELOPER_TOOLS,"功能设置",self.build_feature_page())
-            self.add_page("style",FluentIcon.FONT,"表格样式",self.build_style_page())
+            self.add_page("timeline",FluentIcon.CALENDAR,"活动时间",self.build_timeline_page())
             self.add_page("io",FluentIcon.SHARE,"导出/导入",self.build_io_page())
 
             self.switch_page("time")
@@ -565,7 +577,7 @@ class Settings(PagedPage):
         return page
 
     def build_timeline_page(self)->QWidget:
-        page,layout=self.create_page("活动时间","拖动时间块可调整课程与活动的起止时间，双击时间块可精确编辑。")
+        page,layout=self.create_page("活动时间","拖动时间块可调整课程与活动的起止时间，双击时间块可精确编辑；显示与编辑功能受“表格样式”页中的开关控制。")
         self.timeline_editor=TimelineEditor(page)
         # 时间被修改后同步刷新“上课时间”页的时间冲突提示
         self.timeline_editor.dataChanged.connect(self.refresh_time_warnings)
@@ -660,7 +672,7 @@ class Settings(PagedPage):
         return page
 
     def build_style_page(self)->QWidget:
-        page,layout=self.create_page("表格样式","设置课程表的表头文字与文字样式。")
+        page,layout=self.create_page("表格样式","设置课程表的表头文字、文字样式与显示内容。")
 
         self.school_name_card=SettingCard(FluentIcon.INFO,"学校名称","设置学校名称（作为表头）")
         self.school_name=LineEdit()
@@ -669,9 +681,23 @@ class Settings(PagedPage):
         self.school_name.textChanged.connect(lambda :self.save_cfg("school_name",self.school_name.text()))
         add_widget(self.school_name_card,layout,0)
 
-        # 设置是否显示教师姓名和表格排版方式
+        # 设置是否显示教师姓名、活动信息与起止时间
         show_teachers=SwitchSettingCard(configItem=cfg.show_teachers,icon=FluentIcon.TAG,title="显示教师姓名",content="在课程名称下方标注任课教师姓名")
         add_widget(show_teachers,layout,0)
+
+        self.show_activities_card=SwitchSettingCard(
+            configItem=cfg.show_activities,icon=FluentIcon.CALENDAR,title="显示活动信息",
+            content="在课程表中插入活动；关闭后“活动时间”页的活动编辑功能也会禁用"
+        )
+        self.show_activities_card.checkedChanged.connect(self.on_display_settings_changed)
+        add_widget(self.show_activities_card,layout,0)
+
+        self.show_times_card=SwitchSettingCard(
+            configItem=cfg.show_times,icon=FluentIcon.STOP_WATCH,title="显示活动和课程时间",
+            content="在课程表中显示各节课与活动的起止时间；关闭后“活动时间”页的时间显示与编辑功能也会禁用"
+        )
+        self.show_times_card.checkedChanged.connect(self.on_display_settings_changed)
+        add_widget(self.show_times_card,layout,0)
 
         text_style=SettingCard(FluentIcon.FONT,"文字样式","设置课程表文字样式")
         self.font_combo=FontComboBox()

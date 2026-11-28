@@ -1,11 +1,11 @@
 import os.path
 
 from PySide6 import QtGui
-from PySide6.QtCore import QRectF,QByteArray
+from PySide6.QtCore import QRectF,QByteArray,QEvent
 from PySide6.QtGui import QKeySequence,QShortcut
 
 from core.generate_core import *
-from core.save_core import SaveThread,Baseline
+from core.save_core import SaveThread,TempBaseline
 from core.system_notification import send_system_notification
 from core.taskbar_progress import TaskbarProgress
 from core.timetable_core import *
@@ -15,8 +15,10 @@ from pages.dialogs import *
 cfg=load_settings()
 
 # 课表高亮配色：浅色 / 深色两套
-_light_colors={"yes":QColor(150,255,150),"no":QColor(255,150,150),"curr":QColor(255,255,200),"same":QColor(170,170,255)}
-_dark_colors={"yes":QColor(100,200,100),"no":QColor(200,100,100),"curr":QColor(170,170,100),"same":QColor(170,170,255)}
+_light_colors={"yes":QColor(150,255,150),"no":QColor(255,150,150),"curr":QColor(255,255,200),"same":QColor(170,170,255),
+               "temp":QColor(255,241,118),"perm":QColor(255,192,0),"sub":QColor(146,208,80)}
+_dark_colors={"yes":QColor(100,200,100),"no":QColor(200,100,100),"curr":QColor(170,170,100),"same":QColor(170,170,255),
+              "temp":QColor(210,190,60),"perm":QColor(200,145,30),"sub":QColor(105,165,65)}
 # 模块级 colors 始终是同一个 dict 实例，主题热切换时原地更新，
 # 这样各处 `colors[...]` 引用无需重新赋值即可拿到新配色
 colors=dict(_light_colors)
@@ -86,6 +88,27 @@ def make_legend(parent=None) -> QWidget:
         layout.addWidget(item)
     return legend
 
+def make_temp_legend(parent=None) -> QWidget:
+    """临时课表的导出配色图例：永久调课橙、暂时调课黄、代课绿"""
+    legend = QWidget(parent)
+    layout = QHBoxLayout(legend)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(16)
+    legend.swatches = {}
+    for key, text in (("perm", "永久调课"), ("temp", "暂时调课"), ("sub", "代课")):
+        item = QWidget(legend)
+        item_layout = QHBoxLayout(item)
+        item_layout.setContentsMargins(0, 0, 0, 0)
+        item_layout.setSpacing(6)
+        swatch = ColorSwatch(colors[key], parent=item)
+        legend.swatches[key] = swatch
+        text_label = BodyLabel(text, item)
+        text_label.setFont(fonts.button)
+        item_layout.addWidget(swatch)
+        item_layout.addWidget(text_label)
+        layout.addWidget(item)
+    return legend
+
 class Generate(QFrame):
     def __init__(self,parent=None):
         super().__init__(parent=parent)
@@ -106,6 +129,13 @@ class Generate(QFrame):
 
         self.operation_layout=QHBoxLayout()
         self.layout.addLayout(self.operation_layout)
+        # 新增控件统一放在顶部按钮的下一行，避免第一行过于拥挤
+        # 用固定高度的容器包住，防止布局把多余空间分配到这一行
+        self.temp_operation_widget=QWidget(view)
+        self.temp_operation_widget.setFixedHeight(40)
+        self.temp_operation_layout=QHBoxLayout(self.temp_operation_widget)
+        self.temp_operation_layout.setContentsMargins(0,0,0,0)
+        self.layout.addWidget(self.temp_operation_widget)
         # 生成课程表按钮
         self.generate_button=PrimaryDropDownPushButton()
         self.generate_button.setText("生成课程表")
@@ -151,12 +181,6 @@ class Generate(QFrame):
         self.save_menu.addSeparator()
         self.save_menu.addAction(Action(QtGui.QIcon("images/cses.png"),"导出CSES课表v1",triggered=lambda :self.save_timetable("cses_v1"),toolTip="可直接导入Class Island、Class Widgets等班级大屏课表软件"))
         self.save_menu.addAction(Action(QtGui.QIcon("images/cses.png"),"导出CSES课表v2",triggered=lambda :self.save_timetable("cses"),toolTip="当前部分软件尚未支持，如课表软件提示导入失败请尝试v1版本导入"))
-        # 以保存的课程表方案为基准导出：与基准不同的单元格在 Excel 中标黄
-        self.compare_plan_name:str|None=None
-        self.compare_menu:CheckableMenu|None=None
-        self.save_menu.addSeparator()
-        self.save_button.pressed.connect(self.rebuild_compare_menu)
-        self.rebuild_compare_menu()
         self.save_button.setMenu(self.save_menu)
         add_widget(self.save_button,self.operation_layout,0)
 
@@ -207,6 +231,47 @@ class Generate(QFrame):
         self.manage_plan_button.clicked.connect(self.manage_plan)
         add_widget(self.manage_plan_button,self.operation_layout)
 
+        # 临时课表模式：以保存的方案为基准微调，导出时按调整类型标色
+        self.temp_mode=False
+        self.temp_plan_name=""
+        self.temp_baseline_plan={}
+        self.temp_changes={}        # {(班级, 时间): "temp" | "permanent"}
+        self.substitutions={}       # {(班级, 时间): {"all"|"sin"|"dou": 代课老师}}
+        self.temp_change_kind="temp"
+        self.temp_menu=None
+        # 第二行：临时课表入口、调课类型、导出配色说明
+        self.temp_button=DropDownPushButton()
+        self.temp_button.setText("临时课表")
+        self.temp_button.setToolTip("以保存的课程表方案为基准临时调课：左键拖动=暂时调课（黄），右键拖动=永久调课（橙），双击课程=代课（绿）")
+        self.temp_button.setIcon(FluentIcon.CALENDAR)
+        self.temp_button.setFixedSize(160,40)
+        self.temp_button.pressed.connect(self.rebuild_temp_menu)
+        self.rebuild_temp_menu()
+        add_widget(self.temp_button,self.temp_operation_layout,10)
+
+        self.temp_controls=QWidget(self)
+        temp_controls_layout=QHBoxLayout(self.temp_controls)
+        temp_controls_layout.setContentsMargins(0,0,0,0)
+        temp_controls_layout.setSpacing(10)
+        temp_controls_layout.addWidget(BodyLabel("调整类型：",self.temp_controls))
+        self.temp_kind_temp=RadioButton("暂时调课（左键拖动）")
+        self.temp_kind_perm=RadioButton("永久调课（右键拖动）")
+        self.temp_kind_temp.setChecked(True)
+        self.temp_kind_temp.clicked.connect(lambda:self.set_temp_kind("temp"))
+        self.temp_kind_perm.clicked.connect(lambda:self.set_temp_kind("permanent"))
+        temp_controls_layout.addWidget(self.temp_kind_temp)
+        temp_controls_layout.addWidget(self.temp_kind_perm)
+        self.temp_controls.hide()
+        add_widget(self.temp_controls,self.temp_operation_layout,20)
+
+        self.temp_legend_label=BodyLabel("导出配色：",self)
+        self.temp_legend=make_temp_legend(self)
+        self.temp_legend_label.hide()
+        self.temp_legend.hide()
+        add_widget(self.temp_legend_label,self.temp_operation_layout,0)
+        self.temp_operation_layout.addWidget(self.temp_legend)
+        self.temp_operation_layout.addStretch(1)
+
         self.curr_plan=write("当前方案：无",self,self.operation_layout,0)
         self.curr_plan.setFixedHeight(40)
         self.operation_layout.addStretch(1)
@@ -249,10 +314,13 @@ class Generate(QFrame):
         self.timetable_header_layout.addWidget(self.timetable_legend)
         self.timetable_preview=TimeTableWidget(self)
         self.timetable_preview.setContextMenuPolicy(Qt.CustomContextMenu)
+        # 临时模式下双击课程设置代课（单双周格子是 cellWidget，需要过滤 viewport 的事件）
+        self.timetable_preview.viewport().installEventFilter(self)
         self.timetable_preview.currentItemChanged.connect(self.on_timetable_preview_clicked)
         self.timetable_preview.reclicked.connect(self.on_timetable_preview_reclicked)
         self.timetable_preview.dropdown.connect(self.exchange_lessons)
         self.timetable_preview.dragmove.connect(self.on_drag_move)
+        self.timetable_preview.drag_started.connect(self.on_drag_started)
         self.timetable_preview.stored_lesson_dropped.connect(self.add_stored_lesson_to_timetable)
         self.timetable_preview.stored_lesson_dragmove.connect(self.on_stored_lesson_dragmove)
         self.timetable_preview.table_dropped_on_empty.connect(self.move_lesson_to_empty)
@@ -530,7 +598,9 @@ class Generate(QFrame):
     # ==================== 撤销 / 重做 ====================
     def history_extra(self)->dict:
         """随历史快照一起保存的界面状态"""
-        return {"saved":lesson_info.saved,"plan_text":self.curr_plan.text()}
+        return {"saved":lesson_info.saved,"plan_text":self.curr_plan.text(),
+                "temp_changes":dict(self.temp_changes),
+                "substitutions":{key:dict(value) for key,value in self.substitutions.items()}}
 
     def push_history(self,snapshot:tuple|None=None):
         """记录一步可撤销的操作，应在修改课表之前调用"""
@@ -539,10 +609,21 @@ class Generate(QFrame):
         self.history.push(snapshot)
         self.refresh_history_actions()
 
-    def apply_history_extra(self,snapshot:tuple):
-        """恢复随快照保存的界面状态（课表数据由 TimetableHistory 恢复）"""
+    def apply_history_extra(self,snapshot:tuple)->bool:
+        """恢复随快照保存的界面状态（课表数据由 TimetableHistory 恢复）
+
+        :return: 临时调课记录是否发生变化（仅代课变化时课表 diff 为空，需要额外刷新）
+        """
         if "plan_text" in snapshot[1]:
             self.curr_plan.setText(snapshot[1]["plan_text"])
+        metadata_changed=False
+        if self.temp_mode and "temp_changes" in snapshot[1]:
+            new_changes=dict(snapshot[1]["temp_changes"])
+            new_substitutions={key:dict(value) for key,value in snapshot[1]["substitutions"].items()}
+            metadata_changed=new_changes!=self.temp_changes or new_substitutions!=self.substitutions
+            self.temp_changes=new_changes
+            self.substitutions=new_substitutions
+        return metadata_changed
 
     def refresh_history_actions(self):
         """根据撤销/重做栈刷新按钮状态"""
@@ -568,15 +649,28 @@ class Generate(QFrame):
             if len(subjects)>=2:  # 单双周两节课：用上下分隔的控件显示
                 sin_text=subjects[0].name+("\n"+clas.get_teacher_names(subjects[0]) if cfg.show_teachers.value else "")
                 dou_text=subjects[1].name+("\n"+clas.get_teacher_names(subjects[1]) if cfg.show_teachers.value else "")
-                self.timetable_preview.setCellWidget(row,column,sindou_widget(sin_text,dou_text,self.timetable_preview.font()))
+                substitute_texts=self.substitution_texts(clas,curr_time)
+                if substitute_texts.get("sin"):
+                    sin_text+="\n"+substitute_texts["sin"]
+                if substitute_texts.get("dou"):
+                    dou_text+="\n"+substitute_texts["dou"]
+                widget=sindou_widget(sin_text,dou_text,self.timetable_preview.font())
+                # 临时模式下让鼠标事件穿透到表格，双击才能设置代课
+                widget.setAttribute(Qt.WA_TransparentForMouseEvents,self.temp_mode)
+                self.timetable_preview.setCellWidget(row,column,widget)
                 item.setText("")
             else:
                 if self.timetable_preview.cellWidget(row,column) is not None:
                     self.timetable_preview.removeCellWidget(row,column)
-                item.setText(str(subjects[0])+("\n"+clas.get_teacher_names(subjects[0]) if cfg.show_teachers.value else ""))
+                cell_text=str(subjects[0])+("\n"+clas.get_teacher_names(subjects[0]) if cfg.show_teachers.value else "")
+                substitute_texts=self.substitution_texts(clas,curr_time)
+                if substitute_texts.get("all"):
+                    cell_text+="\n"+substitute_texts["all"]
+                item.setText(cell_text)
             item.setData(Qt.UserRole,item.text())
+        self.apply_temp_cell_styles()
 
-    def on_history_restored(self,changed:dict[str,set[Time]]|None=None):
+    def on_history_restored(self,changed:dict[str,set[Time]]|None=None,metadata_changed=False):
         """撤销/重做后刷新界面：只更新发生变化的部分"""
         self.hide_lesson_details()
         self.refresh_history_actions()
@@ -586,6 +680,8 @@ class Generate(QFrame):
             return
         changed={class_name:times for class_name,times in changed.items() if times}
         if not changed:
+            if metadata_changed:  # 仅代课等临时记录变化，课表内容没变
+                self.refresh_timetable(False)
             return
         self.refresh_object_tree(changed.keys())  # 只重建受影响班级的徽标
         if getattr(self,"preview_mode",None)=="class":
@@ -603,8 +699,8 @@ class Generate(QFrame):
         result=self.history.undo(self.history.snapshot(self.history_extra()))
         if result is None:
             return
-        self.apply_history_extra(result[0])
-        self.on_history_restored(result[1])
+        metadata_changed=self.apply_history_extra(result[0])
+        self.on_history_restored(result[1],metadata_changed)
         logging.info(f"已撤销上一步操作，还可撤销 {len(self.history.undo_stack)} 步")
 
     def redo(self):
@@ -614,8 +710,8 @@ class Generate(QFrame):
         result=self.history.redo(self.history.snapshot(self.history_extra()))
         if result is None:
             return
-        self.apply_history_extra(result[0])
-        self.on_history_restored(result[1])
+        metadata_changed=self.apply_history_extra(result[0])
+        self.on_history_restored(result[1],metadata_changed)
         logging.info(f"已重做一步操作，还可重做 {len(self.history.redo_stack)} 步")
 
     def clear_timetables(self,clear_object):
@@ -648,13 +744,18 @@ class Generate(QFrame):
             for item in custom_msgbox.class_combo.selectedItems():
                 class_lst.append(lesson_info.classes[item.text])
 
-        self.push_history()
+        before=self.history.snapshot(self.history_extra())
+        self.push_history(before)
         for clas in class_lst:
             clas.reset()
+        self.record_temp_changes(before)
         self.refresh_timetable()
         self.refresh_object_tree()
 
     def generate_timetables(self,generate_object):
+        if self.temp_mode:
+            Toast.warning("临时课表模式下不能生成课表","请先退出临时课表模式",parent=self,duration=2000)
+            return
         try:
             logging.debug(f"当前配置：{len(lesson_info.class_names)}个班级，{len(lesson_info.subjects)}个科目，{len(lesson_info.teachers)}个老师")
 
@@ -910,6 +1011,7 @@ class Generate(QFrame):
             self._last_details_args=None
             self.timetable_legend.hide()
             self.teacher_timetable_pane.hide()
+            self.apply_temp_cell_styles()  # 恢复调课/代课的导出配色
         except Exception as error:
             logging.debug(f"清除课表高亮出错：{error}")
 
@@ -917,11 +1019,14 @@ class Generate(QFrame):
         """系统颜色模式热切换后：刷新高亮配色、图例色块，并用新配色重绘当前高亮"""
         try:
             refresh_colors()
-            for key, swatch in getattr(self.timetable_legend, "swatches", {}).items():
-                swatch.set_color(colors[key])
+            for legend in (self.timetable_legend,getattr(self,"temp_legend",None)):
+                for key, swatch in getattr(legend, "swatches", {}).items():
+                    swatch.set_color(colors[key])
             args = getattr(self, "_last_details_args", None)
             if args and getattr(self, "preview_mode", None) == "class":
                 self.show_lesson_details(*args)
+            else:
+                self.apply_temp_cell_styles()
         except Exception as error:
             logging.debug(f"主题切换后刷新课表高亮失败：{error}")
 
@@ -981,6 +1086,8 @@ class Generate(QFrame):
         try:
             if item is None:
                 return
+            if self.temp_mode and self.sender() is self.timetable_preview and getattr(self,"preview_mode",None)=="class":
+                return  # 临时模式下双击用于设置代课（由 viewport 的事件过滤器处理）
             title,lessons=self.collect_double_clicked_lessons(item)
             if not lessons:
                 if self.sender() is not self.timetable_preview or self.preview_mode not in ("teacher","subject"):
@@ -1055,6 +1162,7 @@ class Generate(QFrame):
             card=DraggableLessonCard(subject,self.preview_object.get_teacher_names(subject),remain_num=remain_num)
             # 点击或开始拖拽卡片时在课表立刻高亮能否放入
             card.card_activated.connect(self.on_stored_card_activated)
+            card.drag_started.connect(self.on_drag_started)
             self.lesson_storage_layout.addWidget(card)
             self.stored_lesson_cards.append(card)
 
@@ -1111,6 +1219,7 @@ class Generate(QFrame):
                 clas.add_lesson(target_time,source_subject)
             # 并课课程：并课班级也放入对应课程（并课班级要在同一时间上这门课）
             add_merged_lesson(clas,target_time,source_subject)
+            self.record_temp_changes(before)
             self.refresh_object_tree()
             self.refresh_timetable(False)
             self.show_lesson_details(clas.get_lessons(target_time),target_time)
@@ -1155,6 +1264,7 @@ class Generate(QFrame):
                 clas.add_lesson(target_time,s)
             # 并课课程：并课班级的对应课程跟着一起移动
             adjust_merged_lessons(clas,source_time,target_time,source_subjects)
+            self.record_temp_changes(before)
             self.refresh_timetable()
             self.show_lesson_details(source_subjects,target_time)
             lesson_info.saved=False
@@ -1170,10 +1280,12 @@ class Generate(QFrame):
             subjects=self.preview_object.get_lessons(curr_time)
             if not subjects or (curr_time,subjects[0]) in self.preview_object.set_lessons.items():
                 return
-            self.push_history()
+            before=self.history.snapshot(self.history_extra())
+            self.push_history(before)
             self.preview_object.remove_lesson(curr_time)
             # 并课课程：并课班级的对应课程跟着一起收回暂存区
             store_merged_lessons(self.preview_object,curr_time,subjects)
+            self.record_temp_changes(before)
             self.refresh_timetable()
             lesson_info.saved=False
             self.refresh_object_tree()
@@ -1204,6 +1316,7 @@ class Generate(QFrame):
             # 并课课程：并课班级的对应课程跟着一起调整（两个方向上的课程都要跟）
             adjust_merged_lessons(clas,curr_time,target_time,curr_subjects)
             adjust_merged_lessons(clas,target_time,curr_time,target_subjects)
+            self.record_temp_changes(before)
 
             self.refresh_timetable(False)
             self.refresh_object_tree()
@@ -1250,16 +1363,26 @@ class Generate(QFrame):
                     if not curr_item:
                         continue
                     curr_subjects=self.preview_object.get_lessons(curr_time)
-                    curr_item.setData(Qt.UserRole,curr_item.text())
+                    substitute_texts=self.substitution_texts(self.preview_object,curr_time)
                     if len(curr_subjects)<2:
+                        if substitute_texts.get("all"):
+                            curr_item.setText(curr_item.text()+"\n"+substitute_texts["all"])
+                        curr_item.setData(Qt.UserRole,curr_item.text())
                         continue
                     sin_text=curr_subjects[0].name+("\n"+self.preview_object.get_teacher_names(curr_subjects[0]) if cfg.show_teachers.value else "")
                     dou_text=curr_subjects[1].name+("\n"+self.preview_object.get_teacher_names(curr_subjects[1]) if cfg.show_teachers.value else "")
-                    self.timetable_preview.setCellWidget(lesson-1,day-1,sindou_widget(sin_text,dou_text,self.timetable_preview.font()))
-                    self.timetable_preview.setCellWidget(lesson-1,day-1,sindou_widget(sin_text,dou_text,self.timetable_preview.font()))
+                    if substitute_texts.get("sin"):
+                        sin_text+="\n"+substitute_texts["sin"]
+                    if substitute_texts.get("dou"):
+                        dou_text+="\n"+substitute_texts["dou"]
+                    widget=sindou_widget(sin_text,dou_text,self.timetable_preview.font())
+                    widget.setAttribute(Qt.WA_TransparentForMouseEvents,self.temp_mode)
+                    self.timetable_preview.setCellWidget(lesson-1,day-1,widget)
                     curr_item.setText("")
+                    curr_item.setData(Qt.UserRole,curr_item.text())
             self.timetable_legend.hide()
             self.show_stored_lesson_cards()
+            self.apply_temp_cell_styles()
             if set_size:
                 self.set_timetables_size()
         elif self.preview_mode=="subject":
@@ -1339,17 +1462,27 @@ class Generate(QFrame):
                         if not curr_item:
                             continue
                         curr_subjects=self.preview_object.get_lessons(curr_time)
-                        curr_item.setData(Qt.UserRole,curr_item.text())
+                        substitute_texts=self.substitution_texts(self.preview_object,curr_time)
                         if len(curr_subjects)<2:
+                            if substitute_texts.get("all"):
+                                curr_item.setText(curr_item.text()+"\n"+substitute_texts["all"])
+                            curr_item.setData(Qt.UserRole,curr_item.text())
                             continue
                         sin_text=curr_subjects[0].name+("\n"+self.preview_object.get_teacher_names(curr_subjects[0]) if cfg.show_teachers.value else "")
                         dou_text=curr_subjects[1].name+("\n"+self.preview_object.get_teacher_names(curr_subjects[1]) if cfg.show_teachers.value else "")
-                        self.timetable_preview.setCellWidget(lesson-1,day-1,sindou_widget(sin_text,dou_text,self.timetable_preview.font()))
-                        self.timetable_preview.setCellWidget(lesson-1,day-1,sindou_widget(sin_text,dou_text,self.timetable_preview.font()))
+                        if substitute_texts.get("sin"):
+                            sin_text+="\n"+substitute_texts["sin"]
+                        if substitute_texts.get("dou"):
+                            dou_text+="\n"+substitute_texts["dou"]
+                        widget=sindou_widget(sin_text,dou_text,self.timetable_preview.font())
+                        widget.setAttribute(Qt.WA_TransparentForMouseEvents,self.temp_mode)
+                        self.timetable_preview.setCellWidget(lesson-1,day-1,widget)
                         curr_item.setText("")
+                        curr_item.setData(Qt.UserRole,curr_item.text())
                 self.timetable_legend.hide()
                 self.preview_class_scope.hide()
                 self.show_stored_lesson_cards()
+                self.apply_temp_cell_styles()
                 if set_size:
                     self.set_timetables_size()
             elif object_item.parent() is not None and object_item.parent().text(0) =="学科课表":
@@ -1367,6 +1500,10 @@ class Generate(QFrame):
             else:
                 raise ValueError("未知的课程表类型")
             self.teacher_timetable_pane.hide()
+            # 只有班级课表支持右键拖拽调课，教师/学科/总表模式禁用
+            self.timetable_preview.setRightDragEnabled(getattr(self,"preview_mode",None)=="class")
+            if self.temp_mode:
+                self.update_temp_actions()
         except:
             return
 
@@ -1381,73 +1518,284 @@ class Generate(QFrame):
             logging.critical(f"生成课程表出错：\n{e}")
             show_error(self,error)
 
-    def rebuild_compare_menu(self):
-        """按当前已保存的方案重建"以方案为基准"子菜单
+    # ==================== 临时课表模式 ====================
+    def on_drag_started(self,button):
+        """拖拽开始时按鼠标键切换调课类型：左键临时调课、右键永久调课"""
+        if not self.temp_mode:
+            return
+        self.set_temp_kind("permanent" if button==Qt.RightButton else "temp")
 
-        RoundMenu.clear() 不会清掉分隔线，所以每次都重建整个子菜单，
-        否则反复打开导出菜单会不断累积多余的分隔线。
-        """
-        try:
-            plan_names=list(cfg.timetable_plans.value.keys())
-            # 已选方案的记录可能在其他页面被删除，这里同步清掉
-            if self.compare_plan_name not in plan_names:
-                self.compare_plan_name=None
-            menu=CheckableMenu("以方案为基准（差异标黄）",self)
-            none_action=Action("不对比",triggered=lambda:self.set_compare_plan(None))
-            none_action.setCheckable(True)
-            none_action.setChecked(self.compare_plan_name is None)
-            menu.addAction(none_action)
-            if not plan_names:
-                hint=Action("暂无已保存的课程表方案")
-                hint.setEnabled(False)
-                menu.addAction(hint)
-            else:
-                menu.addSeparator()
-                for plan_name in plan_names:
-                    action=Action(plan_name,triggered=lambda checked=False,name=plan_name:self.set_compare_plan(name))
-                    action.setCheckable(True)
-                    action.setChecked(plan_name==self.compare_plan_name)
-                    menu.addAction(action)
-            if self.compare_menu is not None:
-                self.save_menu.removeMenu(self.compare_menu)
-                self.compare_menu.deleteLater()
-            self.compare_menu=menu
-            self.save_menu.addMenu(menu)
-        except Exception as error:
-            logging.debug(f"重建导出对比菜单出错：{error}")
-
-    def set_compare_plan(self,plan_name:str|None):
-        """设置导出时的对比基准方案（None 表示不对比）"""
-        self.compare_plan_name=plan_name
-        if plan_name:
-            logging.info(f"导出对比基准方案：{plan_name}")
-            Toast.info("已选择对比基准方案",f"导出时会把与「{plan_name}」不同的单元格标黄",parent=self,duration=3000)
+    def set_temp_kind(self,kind:str):
+        """切换本次调整的调课类型（暂时/永久），影响之后的每次手动调课"""
+        self.temp_change_kind=kind
+        if kind=="permanent":
+            self.temp_kind_perm.setChecked(True)
         else:
-            logging.info("取消导出对比基准方案")
-        self.rebuild_compare_menu()
+            self.temp_kind_temp.setChecked(True)
+        logging.debug(f"临时课表调课类型：{'永久' if kind=='permanent' else '暂时'}调课")
 
-    def load_compare_baseline(self)->Baseline|None:
-        """读取对比基准方案；方案文件丢失时提示并取消对比，与当前设置不匹配时返回 None"""
-        plan_name=self.compare_plan_name
-        if not plan_name:
+    def rebuild_temp_menu(self):
+        """按当前状态重建"临时课表"菜单（整个替换，避免分隔线累积）"""
+        try:
+            menu=RoundMenu("",self)
+            if self.temp_mode:
+                current=Action(f"基准方案：{self.temp_plan_name}")
+                current.setEnabled(False)
+                menu.addAction(current)
+                menu.addSeparator()
+                menu.addAction(Action("退出临时课表模式",triggered=self.exit_temp_mode))
+            else:
+                plan_names=list(cfg.timetable_plans.value.keys())
+                if not plan_names:
+                    hint=Action("暂无已保存的课程表方案")
+                    hint.setEnabled(False)
+                    menu.addAction(hint)
+                else:
+                    hint=Action("选择基准方案，开启临时课表")
+                    hint.setEnabled(False)
+                    menu.addAction(hint)
+                    menu.addSeparator()
+                    for plan_name in plan_names:
+                        menu.addAction(Action(plan_name,triggered=lambda checked=False,name=plan_name:self.enter_temp_mode(name)))
+            old_menu=self.temp_menu
+            self.temp_menu=menu
+            self.temp_button.setMenu(menu)
+            if old_menu is not None:
+                old_menu.deleteLater()
+        except Exception as error:
+            logging.debug(f"重建临时课表菜单出错：{error}")
+
+    def update_temp_actions(self):
+        """临时模式下禁用会破坏基准的操作（生成、清空、管理方案）"""
+        if not hasattr(self,"generate_school_action"):
+            return
+        if self.temp_mode:
+            for action in (self.generate_school_action,self.generate_grade_action,self.generate_class_action,self.generate_custom_action,
+                           self.clear_school_action,self.clear_grade_action,self.clear_class_action,self.clear_custom_action):
+                action.setEnabled(False)
+            self.manage_plan_button.setEnabled(False)
+        else:
+            for action in (self.generate_school_action,self.generate_custom_action,
+                           self.clear_school_action,self.clear_custom_action):
+                action.setEnabled(True)
+            self.manage_plan_button.setEnabled(True)
+
+    def enter_temp_mode(self,plan_name:str):
+        """载入所选方案并开启临时课表模式"""
+        try:
+            plan_info=cfg.timetable_plans.value.get(plan_name)
+            if not plan_info:
+                Toast.error("方案不存在","请先在“管理课程表方案”中保存课表",parent=self,duration=3000)
+                return
+            filename=plan_info["filename"]
+            if not os.path.exists(filename):
+                Toast.error("方案文件已丢失","无法开启临时课表",duration=-1,parent=self)
+                return
+            plan=read_plan_file(filename)
+            if not check_plan_compatible(plan):
+                Toast.error("方案与当前设置不匹配","该方案不是在当前设置下生成的，无法开启临时课表",duration=-1,parent=self)
+                return
+            if not lesson_info.saved:
+                dialog=MessageBox("开启临时课表？","当前课表有尚未保存的修改，开启临时课表会载入所选方案并覆盖当前课表，是否继续？",self)
+                if not dialog.exec():
+                    return
+            self.push_history()
+            apply_plan(plan)
+            self.temp_mode=True
+            self.temp_plan_name=plan_name
+            self.temp_baseline_plan=plan
+            self.temp_changes.clear()
+            self.substitutions.clear()
+            self.temp_change_kind="temp"
+            self.temp_kind_temp.setChecked(True)
+            self.temp_controls.show()
+            self.temp_legend_label.show()
+            self.temp_legend.show()
+            self.temp_button.setText("临时课表（开）")
+            self.temp_button.setToolTip(f"临时课表进行中，基准方案：{plan_name}，点击可退出")
+            self.curr_plan.setText("当前方案："+plan_name)
+            lesson_info.saved=True
+            self.update_temp_actions()
+            # 只刷新剩余课程徽标，保留用户当前查看的班级/教师/总表，不强制切到第一个班级
+            self.refresh_object_tree()
+            self.refresh_timetable()
+            self.hide_lesson_details()
+            self.rebuild_temp_menu()
+            logging.info(f"开启临时课表模式，基准方案：{plan_name}")
+        except Exception as error:
+            e=traceback.format_exc()
+            logging.critical(f"开启临时课表出错：\n{e}")
+            show_error(self,error)
+
+    def exit_temp_mode(self):
+        """退出临时课表模式：保留当前课表，清除调课/代课标记"""
+        if not self.temp_mode:
+            return
+        dialog=MessageBox("退出临时课表模式？","退出后当前课表会保留，但调课/代课的导出标记会被清除；如需长期保留这份课表，请在退出后通过“管理课程表方案”保存。",self)
+        if not dialog.exec():
+            return
+        had_changes=bool(self.temp_changes or self.substitutions)
+        self.temp_mode=False
+        self.temp_plan_name=""
+        self.temp_baseline_plan={}
+        self.temp_changes.clear()
+        self.substitutions.clear()
+        self.temp_controls.hide()
+        self.temp_legend_label.hide()
+        self.temp_legend.hide()
+        self.temp_button.setText("临时课表")
+        self.temp_button.setToolTip("以保存的课程表方案为基准临时调课：左键拖动=暂时调课（黄），右键拖动=永久调课（橙），双击课程=代课（绿）")
+        if had_changes:
+            lesson_info.saved=False
+        self.update_temp_actions()
+        self.rebuild_temp_menu()
+        self.change_timetable()
+        self.refresh_timetable()
+        self.hide_lesson_details()
+        logging.info("退出临时课表模式")
+        Toast.info("已退出临时课表模式","当前课表已保留；如需长期保存请使用“管理课程表方案”",parent=self,duration=3000)
+
+    def record_temp_changes(self,before:tuple|None):
+        """把本次操作改动的格子按当前调课类型记录下来，并清掉被改动格子的代课标记"""
+        if not self.temp_mode or not before:
+            return
+        for class_name,timetable in before[0].items():
+            clas=lesson_info.classes.get(class_name)
+            if clas is None:
+                continue
+            current=clas.__json__()
+            for time_str,old_subjects in timetable.items():
+                new_subjects=current.get(time_str,[])
+                if old_subjects==new_subjects:
+                    continue
+                self.temp_changes[(class_name,time_str)]=self.temp_change_kind
+                self.clear_substitution_for_change(class_name,time_str,old_subjects,new_subjects)
+        logging.debug(f"记录临时调课，当前共 {len(self.temp_changes)} 个变化格子")
+
+    def clear_substitution_for_change(self,class_name:str,time_str:str,old_subjects:list,new_subjects:list):
+        """课表内容变化后，按周清除不再成立的代课记录"""
+        key=(class_name,time_str)
+        substitution=self.substitutions.get(key)
+        if not substitution:
+            return
+        if substitution.get("all") or len(old_subjects)!=len(new_subjects):
+            self.substitutions.pop(key,None)
+            return
+        for week,index in (("sin",0),("dou",1)):
+            if week not in substitution:
+                continue
+            old=old_subjects[index] if index<len(old_subjects) else None
+            new=new_subjects[index] if index<len(new_subjects) else None
+            if old!=new:
+                substitution.pop(week,None)
+        if not substitution:
+            self.substitutions.pop(key,None)
+
+    def substitution_texts(self,clas:Class,time:Time)->dict[str,str]:
+        """该格需要追加的代课文字（不含换行），按 all/sin/dou 返回"""
+        if not self.temp_mode:
+            return {}
+        substitution=self.substitutions.get((clas.name,str(time)))
+        if not substitution:
+            return {}
+        texts={}
+        if substitution.get("all"):
+            texts["all"]=f"{substitution['all']}代"
+        if substitution.get("sin"):
+            texts["sin"]=f"{substitution['sin']}代"
+        if substitution.get("dou"):
+            texts["dou"]=f"{substitution['dou']}代"
+        return texts
+
+    def temp_cell_color(self,clas:Class,time:Time):
+        """临时课表模式下该格在预览中的底色（与导出配色一致）"""
+        if not self.temp_mode:
             return None
-        plan_info=cfg.timetable_plans.value.get(plan_name)
-        if not plan_info:
-            self.set_compare_plan(None)
-            Toast.warning("对比基准方案已不存在","本次导出不标黄差异",parent=self,duration=3000)
-            return None
-        if not os.path.exists(os.path.join(appdata,plan_info["filename"])):
-            logging.warning(f"对比基准方案文件丢失：{plan_name}")
-            self.set_compare_plan(None)
-            Toast.error("对比基准方案文件已丢失","本次导出不标黄差异",parent=self,duration=3000)
-            return None
-        plan=read_plan_file(plan_info["filename"])
-        if not check_plan_compatible(plan):
-            logging.error(f"对比基准方案与当前设置不匹配：{plan_name}")
-            Toast.error("对比基准方案与当前设置不匹配","该方案不是在当前设置下生成的，无法对比",parent=self,duration=-1)
-            return None
-        logging.info(f"已加载对比基准方案：{plan_name}")
-        return Baseline(plan)
+        key=(clas.name,str(time))
+        if self.substitutions.get(key):
+            return colors["sub"]
+        current=[subject.name for subject in clas.get_lessons(time) or []]
+        if self.temp_baseline_plan.get(clas.name,{}).get(str(time),[])!=current:
+            return colors["perm"] if self.temp_changes.get(key)=="permanent" else colors["temp"]
+        return None
+
+    def apply_temp_cell_styles(self):
+        """把调课/代课按导出配色画到预览表上；点击课程时会被可调课高亮覆盖"""
+        if not (self.temp_mode and getattr(self,"preview_mode",None)=="class"):
+            return
+        clas=self.preview_object
+        for day in range(1,6):
+            for lesson in range(1,cfg.day_class_num+1):
+                curr_time=Time(day,lesson)
+                item=self.timetable_preview.item(lesson-1,day-1)
+                if item is None:
+                    continue
+                color=self.temp_cell_color(clas,curr_time)
+                if color is None:
+                    item.setBackground(QtGui.QBrush(Qt.NoBrush))
+                    item.setToolTip("")
+                    continue
+                item.setBackground(color)
+                substitution=self.substitutions.get((clas.name,str(curr_time)))
+                if substitution:
+                    item.setToolTip("代课："+"、".join(substitution.values())+"（导出标绿）")
+                elif color==colors["perm"]:
+                    item.setToolTip("永久调课（导出标橙）")
+                else:
+                    item.setToolTip("暂时调课（导出标黄）")
+
+    def edit_substitution(self,row:int,col:int):
+        """双击班级课表的课程：设置/取消代课老师"""
+        try:
+            if not self.temp_mode or getattr(self,"preview_mode",None)!="class":
+                return
+            clas=self.preview_object
+            time=Time(col+1,row+1)
+            subjects=clas.get_lessons(time)
+            if not subjects:
+                Toast.warning("该位置没有课程","请双击有课程的位置设置代课",parent=self,duration=2000)
+                return
+            key=(clas.name,str(time))
+            existing=self.substitutions.get(key,{})
+            dialog=SubstituteLessonMsgbox(clas,time,list(subjects),existing,self)
+            if not dialog.exec():
+                return
+            before=self.history.snapshot(self.history_extra())
+            if dialog.remove:
+                if not existing:
+                    return
+                self.push_history(before)
+                self.substitutions.pop(key,None)
+                logging.info(f"取消代课：{clas.name} {time}")
+            else:
+                new_substitution=dict(existing)
+                new_substitution[dialog.week]=dialog.teacher_name
+                self.push_history(before)
+                self.substitutions[key]=new_substitution
+                logging.info(f"设置代课：{clas.name} {time} 第{dialog.week}周/整周 -> {dialog.teacher_name}")
+            self.hide_lesson_details()
+            self.refresh_timetable(False)
+            self.set_timetables_size()
+        except Exception as error:
+            e=traceback.format_exc()
+            logging.critical(f"设置代课出错：\n{e}")
+            show_error(self,error)
+
+    def eventFilter(self,obj,event):
+        """临时模式下双击课程表（含单双周的单元格控件）设置代课"""
+        try:
+            if (self.temp_mode and getattr(self,"preview_mode",None)=="class"
+                    and event.type()==QEvent.Type.MouseButtonDblClick
+                    and obj is self.timetable_preview.viewport()):
+                pos=event.position().toPoint()
+                row=self.timetable_preview.rowAt(pos.y())
+                col=self.timetable_preview.columnAt(pos.x())
+                if row>=0 and col>=0:
+                    self.edit_substitution(row,col)
+                    return True
+        except Exception as error:
+            logging.debug(f"临时课表双击处理出错：{error}")
+        return super().eventFilter(obj,event)
 
     def save_timetable(self,file):
         logging.info("导出按钮被点击")
@@ -1458,10 +1806,9 @@ class Generate(QFrame):
                 logging.info("用户取消导出（暂存区有课程）")
                 return
         baseline=None
-        if file not in ("cses","cses_v1"):
-            baseline=self.load_compare_baseline()
-            if self.compare_plan_name and baseline is None:  # 方案不匹配：提示已给出，取消导出
-                return
+        if self.temp_mode and file not in ("cses","cses_v1"):
+            # 临时课表：以进入模式时的方案快照为基准，按调课类型标色
+            baseline=TempBaseline(self.temp_baseline_plan,self.temp_changes,self.substitutions)
         if file in ("cses","cses_v1"):
             # CSES 导出为每个班级一个 YAML 文件，需选择保存目录
             filename=QFileDialog.getExistingDirectory(self,"导出CSES课表（每个班级一个YAML文件）","")
@@ -1499,6 +1846,9 @@ class Generate(QFrame):
 
     def manage_plan(self):
         """统一管理课程表方案（保存、加载、删除）"""
+        if self.temp_mode:
+            Toast.warning("临时课表模式下不能管理方案","请先退出临时课表模式",parent=self,duration=2000)
+            return
         manage_msg = PlanManagerMsgbox(curr_plan_name=self.curr_plan.text()[5:], parent=self)
         if manage_msg.exec():
             action = manage_msg.action_taken

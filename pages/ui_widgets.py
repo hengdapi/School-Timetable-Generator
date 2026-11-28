@@ -192,6 +192,8 @@ class TimeTableWidget(TableWidget):
     table_dropped_on_empty = Signal(tuple)
     # 再次按下当前已选中的单元格（emit item，用于"再次点击取消选中"）
     reclicked = Signal(QTableWidgetItem)
+    # 开始拖拽时发出实际使用的鼠标按键：左键=临时调课，右键=永久调课
+    drag_started = Signal(object)
 
     # 最近一次被拖动的暂存区卡片（DraggableLessonCard，由 DraggableLessonCard 设置）
     _dragged_card = None
@@ -210,17 +212,49 @@ class TimeTableWidget(TableWidget):
         self._press_item = None           # 鼠标按下时所在的单元格
         self._press_current_item = None   # 鼠标按下时的当前项（选中项尚未改变）
         self._press_pos = QPoint()        # 鼠标按下位置，用于区分点击与拖拽
+        self._drag_button = Qt.LeftButton # 本次拖拽使用的鼠标按键
+        self._right_dragging = False
+        self._right_drag_enabled = False   # 只有班级课表预览才允许右键拖拽
+
+    def setRightDragEnabled(self,enabled:bool):
+        """设置是否允许右键拖拽（班级课表之外的预览模式禁用）"""
+        self._right_drag_enabled=bool(enabled)
 
     # ---------------------------------------------------------------
-    # 鼠标按下/松开：识别"再次点击当前已选中的单元格"
+    # 鼠标按下/松开：识别"再次点击当前已选中的单元格"，并支持右键拖拽
     # ---------------------------------------------------------------
     def mousePressEvent(self, event):
+        pos = event.position().toPoint()
+        right_ok = self._right_drag_enabled and event.button() == Qt.RightButton
+        if event.button() == Qt.LeftButton or right_ok:
+            # 拖拽可能在别处松开，导致这里的复位没执行；每次新按下都先复位
+            self._right_dragging = False
+            self._drag_button = event.button()
+            self._press_item = self.itemAt(pos)
+            self._press_current_item = self.currentItem() if event.button() == Qt.LeftButton else self._press_item
+            self._press_pos = pos
         # 此时选中项尚未变化，先记录状态，真正的判定放到 mouseReleaseEvent
-        if event.button() == Qt.LeftButton:
-            self._press_item = self.itemAt(event.position().toPoint())
-            self._press_current_item = self.currentItem()
-            self._press_pos = event.position().toPoint()
+        if right_ok:
+            super().mousePressEvent(event)
+            # Qt 默认只从左键开始拖拽，右键要先选中起始格，再由 mouseMoveEvent 手动启动
+            index = self.indexAt(pos)
+            if index.isValid():
+                self.setCurrentIndex(index)
+            return
         super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        # 右键拖拽：超过启动距离后手动开始拖拽（仅班级课表预览允许）
+        if (self._right_drag_enabled and event.buttons() & Qt.RightButton and self._press_item is not None
+                and not self._right_dragging
+                and (event.position().toPoint() - self._press_pos).manhattanLength() >= QApplication.startDragDistance()):
+            self._right_dragging = True
+            self._drag_button = Qt.RightButton
+            self.startDrag(Qt.CopyAction | Qt.MoveAction)
+            self._press_item = None
+            self._press_current_item = None
+            return
+        super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
         # currentItemChanged 在同一格上再次点击时不会触发，这里额外发信号供"再次点击取消选中"使用。
@@ -235,37 +269,58 @@ class TimeTableWidget(TableWidget):
             self.reclicked.emit(self._press_item)
         self._press_item = None
         self._press_current_item = None
+        self._right_dragging = False
         super().mouseReleaseEvent(event)
 
     # ---------------------------------------------------------------
     # 表格内拖拽：记录源位置
     # ---------------------------------------------------------------
     def startDrag(self, supportedActions):
-        self._dragged_item = self.currentItem()
-        TimeTableWidget._drag_source_item = self.currentItem()
-
-        # 普通文本单元格：交给默认逻辑（默认会按 item 文本渲染预览图）
-        row, col = self.currentRow(), self.currentColumn()
-        if row < 0 or col < 0 or self.cellWidget(row, col) is None:
-            super().startDrag(supportedActions)
-            return
-
-        # 使用 setCellWidget 的单元格：QTableWidget 默认不把 cell widget
-        # 画进拖拽预览图（它只画 item 的文本/图标），这里手动渲染控件作为预览图
-        indexes = self.selectedIndexes()
+        # 通知界面本次是临时调课（左键）还是永久调课（右键）
+        self.drag_started.emit(self._drag_button)
+        item=self.currentItem()
+        self._dragged_item=item
+        TimeTableWidget._drag_source_item=item
+        indexes=self.selectedIndexes()
         if not indexes:
             return
-        mime_data = self.model().mimeData(indexes)
 
-        drag = QDrag(self)
-        drag.setMimeData(mime_data)
-
-        widget = self.cellWidget(row, col)
-        pixmap = self._render_cell_pixmap(widget)
+        # 统一自己创建 QDrag：Qt 默认 startDrag 只在左键按下时记录热点位置，
+        # 右键拖拽会沿用上次的按压点，导致预览图偏离指针
+        drag=QDrag(self)
+        drag.setMimeData(self.model().mimeData(indexes))
+        row,col=self.currentRow(),self.currentColumn()
+        widget=self.cellWidget(row,col) if row>=0 and col>=0 else None
+        pixmap=self._render_cell_pixmap(widget) if widget is not None else self._render_item_pixmap(item)
         drag.setPixmap(pixmap)
-        drag.setHotSpot(QPoint(widget.width() // 2, widget.height() // 2))
-
+        cell_rect=self.visualRect(indexes[0])
+        press=self._press_pos if self._press_pos is not None else cell_rect.center()
+        hot=press-cell_rect.topLeft()
+        drag.setHotSpot(QPoint(max(0,min(hot.x(),pixmap.width()-1)),
+                               max(0,min(hot.y(),pixmap.height()-1))))
         drag.exec(supportedActions)
+
+    def _render_item_pixmap(self,item:QTableWidgetItem|None)->QPixmap:
+        """普通文字单元格的拖拽预览图（按设备像素比渲染，高分屏下不模糊）"""
+        rect=self.visualRect(self.currentIndex())
+        width=rect.width() if rect.width()>0 else 120
+        height=rect.height() if rect.height()>0 else 40
+        dpr=self.devicePixelRatioF() if hasattr(self,"devicePixelRatioF") else 1.0
+        if dpr<1.0:
+            dpr=1.0
+        pixmap=QPixmap(int(width*dpr),int(height*dpr))
+        pixmap.setDevicePixelRatio(dpr)
+        pixmap.fill(Qt.white)
+        painter=QPainter(pixmap)
+        painter.setRenderHint(QPainter.Antialiasing,True)
+        painter.setRenderHint(QPainter.TextAntialiasing,True)
+        if item is not None:
+            # 字体与表格显示保持一致，避免默认字体过小导致的糊边
+            painter.setFont(self.font())
+            painter.setPen(item.foreground().color() if item.foreground().style()!=Qt.NoBrush else Qt.black)
+            painter.drawText(0,0,width,height,Qt.AlignCenter,item.text())
+        painter.end()
+        return pixmap
 
     @staticmethod
     def _render_cell_pixmap(widget: QWidget) -> QPixmap:
@@ -392,6 +447,8 @@ class DraggableLessonCard(CardWidget):
     """
 
     card_activated = Signal(str,Subject)
+    # 开始拖拽时发出鼠标按键：左键=临时调课，右键=永久调课
+    drag_started = Signal(object)
 
     def __init__(self, subject: Subject, teacher: "Teacher|str", remain_num: int = 1, parent=None):
         # teacher 可以是 Teacher，也可以是联合授课时的多位老师姓名字符串（如"张三、李四"）
@@ -400,6 +457,8 @@ class DraggableLessonCard(CardWidget):
         self.teacher = teacher
         self.remain_num = remain_num
         self._drag_start_pos = None
+        self._drag_button = Qt.LeftButton
+        self._dragging = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
@@ -436,8 +495,10 @@ class DraggableLessonCard(CardWidget):
     # 鼠标事件：区分"点击"和"拖拽"
     # ---------------------------------------------------------------
     def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
+        if event.button() in (Qt.LeftButton, Qt.RightButton):
             self._drag_start_pos = self._event_pos(event)
+            self._drag_button = event.button()
+            self._dragging = False
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event):
@@ -449,16 +510,17 @@ class DraggableLessonCard(CardWidget):
         super().mouseReleaseEvent(event)
 
     def mouseMoveEvent(self, event):
-        if not (event.buttons() & Qt.LeftButton):
+        if self._dragging or not (event.buttons() & (Qt.LeftButton | Qt.RightButton)):
             return
         current_pos = self._event_pos(event)
         if self._drag_start_pos is None or (current_pos - self._drag_start_pos).manhattanLength() < 4:
             return
+        self._dragging = True
 
+        # 通知界面本次是临时调课（左键）还是永久调课（右键）
+        self.drag_started.emit(self._drag_button)
         # 先激活高亮
         self.card_activated.emit("drag",self.subject)
-
-        # 构造拖拽数据
         mime_data = QMimeData()
         payload = f"{self.subject}\n{self.teacher}".encode("utf-8")
         mime_data.setData("application/x-stored-lesson-card", payload)
@@ -470,11 +532,15 @@ class DraggableLessonCard(CardWidget):
         drag = QDrag(self)
         drag.setMimeData(mime_data)
         drag.setPixmap(pixmap)
-        drag.setHotSpot(QPoint(self.width() // 2, self.height() // 2))
+        # 热点用按下时的位置，预览图才会跟着指针而不是固定在卡片中心
+        press=self._drag_start_pos or QPoint(self.width()//2,self.height()//2)
+        drag.setHotSpot(QPoint(max(0,min(press.x(),pixmap.width()-1)),
+                               max(0,min(press.y(),pixmap.height()-1))))
 
         TimeTableWidget._dragged_card = self
         drag.exec(Qt.CopyAction | Qt.MoveAction)
         TimeTableWidget._dragged_card = None
+        self._dragging = False
 
     # ---------------------------------------------------------------
     # 内部辅助

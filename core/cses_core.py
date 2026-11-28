@@ -141,6 +141,8 @@ def _build_activity_classes() -> list[dict]:
     因此在每个日课表中都作为一项 class 出现在对应时间。
     """
     classes = []
+    if not cfg.show_activities.value:
+        return classes
     for activity in cfg.activity_info.value:
         start_time, end_time = _activity_time_range(activity)
         classes.append({"subject": activity,
@@ -202,10 +204,11 @@ def _build_subjects(clas: Class) -> list[dict]:
         subjects.append(entry)
         used_names.add(name)
     # 每天固定活动同样登记为科目，供日课表中的活动条目引用（活动无任课教师）
-    for activity in cfg.activity_info.value:
-        if activity in used_names:
-            continue
-        subjects.append({"name": activity, "simplified_name": activity[0]})
+    if cfg.show_activities.value:
+        for activity in cfg.activity_info.value:
+            if activity in used_names:
+                continue
+            subjects.append({"name": activity, "simplified_name": activity[0]})
     return subjects
 
 
