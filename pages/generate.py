@@ -1861,43 +1861,44 @@ class Generate(QFrame):
             Toast.warning("临时课表模式下不能管理方案","请先退出临时课表模式",parent=self,duration=2000)
             return
         manage_msg = PlanManagerMsgbox(curr_plan_name=self.curr_plan.text()[5:], parent=self)
-        if manage_msg.exec():
-            action = manage_msg.action_taken
-            if action == "save":
-                # 保存已在对话框内完成，这里只同步界面状态
-                self.curr_plan.setText("当前方案：" + manage_msg.action_plan_name)
-                lesson_info.saved = True
-                logging.info(f"课程表方案保存成功：{manage_msg.action_plan_name}")
-            elif action == "load":
-                plan_name = manage_msg.action_plan_name
-                if not os.path.exists(os.path.join(appdata, cfg.timetable_plans.value[plan_name]["filename"])):
-                    Toast.error("方案文件已丢失，无法加载", "", duration=-1, parent=self)
+        # 保存/删除不会关闭对话框（exec 返回 False），不能再用 exec 的返回值判断是否有操作
+        manage_msg.exec()
+        action = manage_msg.action_taken
+        if action == "save":
+            # 保存已在对话框内完成，这里只同步界面状态
+            self.curr_plan.setText("当前方案：" + manage_msg.action_plan_name)
+            lesson_info.saved = True
+            logging.info(f"课程表方案保存成功：{manage_msg.action_plan_name}")
+        elif action == "load":
+            plan_name = manage_msg.action_plan_name
+            if not os.path.exists(os.path.join(appdata, cfg.timetable_plans.value[plan_name]["filename"])):
+                Toast.error("方案文件已丢失，无法加载", "", duration=-1, parent=self)
+                return
+            if not lesson_info.saved:
+                msgbox = MessageBox("确定加载课程表方案？", "加载方案会使当前的所有修改丢失，建议先保存当前课程表方案，是否继续加载方案？", self)
+                if not msgbox.exec():
                     return
-                if not lesson_info.saved:
-                    msgbox = MessageBox("确定加载课程表方案？", "加载方案会使当前的所有修改丢失，建议先保存当前课程表方案，是否继续加载方案？", self)
-                    if not msgbox.exec():
-                        return
-                plan = read_plan_file(cfg.timetable_plans.value[plan_name]["filename"])
-                if not check_plan_compatible(plan):
-                    Toast.error("课程表方案与当前设置不匹配", "加载的课程表方案不是在当前设置下生成的", duration=-1, parent=self)
-                    logging.error("课程表方案加载失败")
-                    return
-                self.push_history()
-                apply_plan(plan)
-                self.curr_plan.setText("当前方案：" + plan_name)
-                logging.info(f"课程表方案加载成功：{plan_name}")
-                Toast.success("课程表方案加载成功", f"成功加载方案：{plan_name}", parent=self, duration=3000)
-                self.show_object_tree()
-                self.refresh_timetable()
-                self.hide_lesson_details()
-                lesson_info.saved = True
-            elif action == "delete":
-                # 删除已在对话框内完成，这里只同步界面状态
-                plan_names = manage_msg.action_plan_name
-                if self.curr_plan.text()[5:] in plan_names:
-                    self.curr_plan.setText("当前方案：未保存")
-                    lesson_info.saved = False
-                logging.info(f"课程表方案删除成功：{', '.join(plan_names)}")
+            plan = read_plan_file(cfg.timetable_plans.value[plan_name]["filename"])
+            if not check_plan_compatible(plan):
+                Toast.error("课程表方案与当前设置不匹配", "加载的课程表方案不是在当前设置下生成的", duration=-1, parent=self)
+                logging.error("课程表方案加载失败")
+                return
+            self.push_history()
+            apply_plan(plan)
+            self.curr_plan.setText("当前方案：" + plan_name)
+            logging.info(f"课程表方案加载成功：{plan_name}")
+            Toast.success("课程表方案加载成功", f"成功加载方案：{plan_name}", parent=self, duration=3000)
+            self.show_object_tree()
+            self.refresh_timetable()
+            self.hide_lesson_details()
+            lesson_info.saved = True
+        elif action == "delete":
+            # 删除已在对话框内完成，这里只同步界面状态
+            plan_names = manage_msg.action_plan_name
+            if self.curr_plan.text()[5:] in plan_names:
+                self.curr_plan.setText("当前方案：未保存")
+                lesson_info.saved = False
+            logging.info(f"课程表方案删除成功：{', '.join(plan_names)}")
 
     def ask_force(self,target_time:Time)->bool:
         logging.info("询问是否强制调课")

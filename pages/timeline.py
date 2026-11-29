@@ -1006,6 +1006,10 @@ class TimelineEditor(QWidget):
         return messages
 
     def refresh_warnings(self):
+        # 关闭“显示活动和课程时间”后不显示时间，无需弹出时间冲突警告
+        if not self.show_times:
+            self.banner.hide_warning()
+            return
         messages = self.check_conflicts()
         if messages:
             self.banner.show_warning("时间设置有冲突", messages)

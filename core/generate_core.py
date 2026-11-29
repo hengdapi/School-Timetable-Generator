@@ -51,42 +51,52 @@ def check(clas: Class,time: Time,subject: Subject,failed_reasons:set|None=None,c
                 if not teacher.check(time,subject,failed_reasons,conflict_lessons):
                     if failed_reasons is None:
                         return False
-        if subject in clas.set_lessons:
+        fixed_subject=clas.set_lessons.get(time.all_week)
+        if fixed_subject is not None and subject not in clas.alias_group(fixed_subject):
             if failed_reasons is None:
                 return False
-            failed_reasons.add(f"规则冲突：{subject} 是固定课程")
+            failed_reasons.add(f"规则冲突：{time} 必须排 {fixed_subject}")
         time=time.all_week
         for rule in lesson_info.rules:
             if clas not in rule.scope:
                 continue
             if isinstance(rule,SetTimeRule):
-                if time in rule.times and rule.subject!=subject:
+                if time in rule.times and subject not in clas.alias_group(rule.subject):
                     if failed_reasons is None:
                         return False
                     failed_reasons.add(f"规则冲突：{time} 必须排 {rule.subject}")
             # 不能排在指定时间
             elif isinstance(rule,AvoidTimeRule):
                 # 支持只写节次（如"上午第4节"）
-                if subject in rule.subjects and time in rule.times:
+                if subject in clas.expand_subjects(rule.subjects) and time in rule.times:
                     if failed_reasons is None:
                         return False
                     failed_reasons.add(f"规则冲突：{subject} 不能排在 {time} ")
             # 同一时间最多排几节课
             elif isinstance(rule,SetNumRule):
-                if subject in rule.subjects and subject.get_time_num(time)>=int(rule.number):
+                if subject in clas.expand_subjects(rule.subjects) and subject.get_time_num(time)>=int(rule.number):
                     if failed_reasons is None:
                         return False
                     failed_reasons.add(f"规则冲突：{subject} 同一时间 最多排 {rule.number} 节课")
             # 学科不能与另一学科同一时间
             elif isinstance(rule,AvoidSubjectRule):
-                if subject in rule.subjectsA:
-                    for subjectB in rule.subjectsB:
+                subjectsA=clas.expand_subjects(rule.subjectsA)
+                subjectsB=clas.expand_subjects(rule.subjectsB)
+                # 展开后同一学科落在两侧时视为无效约束，跳过以免自己与自己冲突
+                if subject in subjectsA and subject in subjectsB:
+                    continue
+                if subject in subjectsA:
+                    for subjectB in subjectsB:
+                        if subjectB is subject:
+                            continue
                         if subjectB.timetable.get(time):
                             if failed_reasons is None:
                                 return False
                             failed_reasons.add(f"规则冲突：已经在 {", ".join([clas.name for clas in subjectB.timetable.get(time)])} 的 {time} 安排了与 {subject} 冲突的 {subjectB}")
-                elif subject in rule.subjectsB:
-                    for subjectA in rule.subjectsA:
+                elif subject in subjectsB:
+                    for subjectA in subjectsA:
+                        if subjectA is subject:
+                            continue
                         if subjectA.timetable.get(time):
                             if failed_reasons is None:
                                 return False
@@ -132,7 +142,7 @@ def check(clas: Class,time: Time,subject: Subject,failed_reasons:set|None=None,c
                             return False
                         failed_reasons.add(f"规则冲突：{subject} 的教师 {teacher} 在 {time.to_str(True,False)} 会连续上课 {continue_periods} 节，每天最多连堂 {rule.number} 节")
             elif manual and isinstance(rule,SubjectOrderRule):
-                if subject not in rule.subjects:
+                if subject not in clas.expand_subjects(rule.subjects):
                     continue
                 for clas2 in rule.scope:
                     if clas2.left_subjects:
@@ -199,12 +209,12 @@ def check_exchange(clas:Class,time1:Time,time2:Time,failed_reasons:dict[str,set]
 
     if time1.day!=time2.day:
         for subject1 in subjects1:
-            if subject1 in clas.everyday_subjects and clas.count_subject(subject1,Time(time1.day,1),Time(time1.day,cfg.day_class_num))==1:
+            if subject1 in clas.everyday_subjects and clas.count_subject_group(subject1,Time(time1.day,1),Time(time1.day,cfg.day_class_num))==1:
                 failed_reasons1.add(f"规则冲突：{subject1} 每天至少排一节课")
                 return False
         for subject2 in subjects2:
             # subject2 原本在 time2，要按 time2 所在的那天统计当天是否只剩这一节
-            if subject2 in clas.everyday_subjects and clas.count_subject(subject2,Time(time2.day,1),Time(time2.day,cfg.day_class_num))==1:
+            if subject2 in clas.everyday_subjects and clas.count_subject_group(subject2,Time(time2.day,1),Time(time2.day,cfg.day_class_num))==1:
                 failed_reasons2.add(f"规则冲突：{subject2} 每天至少排一节课")
                 return False
 
@@ -356,6 +366,17 @@ class GenerateThread(QThread):
             # 减少连堂：该老师上一节已有课则往后放
             if cfg.reduce_continue.value and any([teacher.is_busy(curr_time.prev) for teacher in teachers]):
                 weight+=15
+            # 教师单双周同节：优先与本班同教师的另一半周配对，或排到教师已有另一周课程的时段
+            if cfg.pair_teacher_half_lessons.value and subject in clas.half_subjects:
+                teacher_set=set(teachers)
+                same_teacher_partner=any(
+                    other is not subject and other in clas.left_subjects and teacher_set&set(clas.get_teachers(other))
+                    for other in clas.half_subjects
+                )
+                if same_teacher_partner:
+                    weight-=40
+                if any(teacher.timetable.get(curr_time.dou_week) for teacher in teachers):
+                    weight-=60
             # 学科均摊：剩余课时多于剩余天数说明落后于进度，优先排
             if cfg.average_subjects.value and left_num>remaining_days:
                 weight-=300
@@ -412,7 +433,7 @@ class GenerateThread(QThread):
                 must_add=None
                 if curr_time.lesson==cfg.day_class_num:
                     for everyday_subject in clas.everyday_subjects:
-                        if not clas.count_subject(everyday_subject,Time(curr_time.day,1),curr_time):
+                        if not clas.count_subject_group(everyday_subject,Time(curr_time.day,1),curr_time):
                             if must_add is not None:
                                 return
                             must_add=everyday_subject
@@ -473,7 +494,12 @@ class GenerateThread(QThread):
                             if not check(clas, curr_time.sin_week, subject):
                                 continue
                             clas.add_lesson(curr_time.sin_week,subject)
-                            for subject2 in clas.half_subjects&set(clas.left_subjects):
+                            partners=clas.half_subjects&set(clas.left_subjects)
+                            if cfg.pair_teacher_half_lessons.value:
+                                # 双周配对优先选同一教师的学科，让教师的单双周课落在同一节
+                                teacher_set=set(clas.get_teachers(subject))
+                                partners=sorted(partners,key=lambda s: 0 if s is not subject and teacher_set&set(clas.get_teachers(s)) else 1)
+                            for subject2 in partners:
                                 if not check(clas, curr_time.dou_week, subject2):
                                     continue
                                 clas.add_lesson(curr_time.dou_week,subject2)
@@ -490,7 +516,9 @@ class GenerateThread(QThread):
                         if not check(clas,curr_time,subject):
                             continue
                         if curr_time.day<5 and subject in clas.everyday_subjects:
-                            if clas.get_subject_left_num(subject)==5-curr_time.day:
+                            # 当天已经排了等价学科（如 A）时，不再强制 B 也排一节
+                            today_group=clas.count_subject_group(subject,Time(curr_time.day,1),Time(curr_time.day,cfg.day_class_num))
+                            if not today_group and clas.get_subject_left_num(subject)==5-curr_time.day:
                                 continue
                         if subject in clas.order_subjects_scope.keys():
                             too_many=False

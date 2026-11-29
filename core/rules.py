@@ -274,9 +274,9 @@ class SetContinueRule(Rule):
 
 class ContinueAliasRule(Rule):
     type="continue_alias"
-    name="学科视为"
-    text="将|{subjectA}|当作|{subjectB}|统计连堂"
-    desc="统计连堂时把学科A视为学科B；仅影响连堂次数，不影响排课数量等其他规则"
+    name="学科等价"
+    text="将|{subjectA}|学科当作|{subjectB}|学科处理"
+    desc="统计连堂时把学科A视为学科B，所有应用于学科B的规则同样应用于学科A（仅单向）"
     args={"subjectA":RuleArg("subjectA","single"),"subjectB":RuleArg("subjectB","single")}
     def __init__(self,scope:list[str],subjectA:str,subjectB:str):
         super().__init__(scope)
@@ -382,28 +382,40 @@ def apply_rules():
     for rule_data in cfg.rules.value:
         rule=get_rule(**rule_data)
         lesson_info.rules.append(rule)
+
+    # 先写入学科等价关系，后面展开学科组时才能看到全部别名（与规则先后顺序无关）
+    for rule in lesson_info.rules:
+        if isinstance(rule,ContinueAliasRule):
+            for clas in rule.scope:
+                clas.continue_alias[rule.subjectA]=rule.subjectB
+
+    for rule in lesson_info.rules:
+        if isinstance(rule,ContinueAliasRule):
+            continue
         for clas in rule.scope:
             if isinstance(rule,SetTimeRule):
                 for rule_time in rule.times:
+                    # 一个时间格只能固定一个学科；A 的兼容在 check() 里按等价学科组判断
                     clas.set_lessons[rule_time]=rule.subject
             elif isinstance(rule,PriorityTimeRule):
+                subjects=clas.expand_subjects(rule.subjects)
                 for rule_time in rule.times:
                     # 复制一份，避免多个班级共用同一个列表而相互污染
                     if rule_time not in clas.priority_subjects:
-                        clas.priority_subjects[rule_time]=list(rule.subjects)
+                        clas.priority_subjects[rule_time]=list(subjects)
                     else:
-                        clas.priority_subjects[rule_time].extend(rule.subjects)
+                        clas.priority_subjects[rule_time].extend(subjects)
             elif isinstance(rule,HalfNumRule):
-                clas.half_subjects.update(rule.subjects)
+                clas.half_subjects.update(clas.expand_subjects(rule.subjects))
             elif isinstance(rule,SetContinueRule):
+                # 连堂额度只记在 B 上：get_continue_times(B) 已经把 A 的课算作 B 的连堂
                 for subject in rule.subjects:
                     clas.continue_num[subject]=rule.number
-            elif isinstance(rule,ContinueAliasRule):
-                clas.continue_alias[rule.subjectA]=rule.subjectB
             elif isinstance(rule,SubjectOrderRule):
-                for subject in rule.subjects:
+                for subject in clas.expand_subjects(rule.subjects):
                     clas.order_subjects_scope[subject]=rule.scope
             elif isinstance(rule,EverydaySubjectRule):
+                # 不把 A 也变成必排；每天至少一节由 count_subject_group 合并判断
                 clas.everyday_subjects.update(rule.subjects)
     save_settings()
 

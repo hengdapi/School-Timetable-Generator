@@ -29,6 +29,7 @@ class Settings(QConfig):
     average_subjects=OptionsConfigItem("rules","average_subjects",True,BoolValidator())
     allow_noon_continuous=OptionsConfigItem("rules","allow_noon_continuous",False,BoolValidator())
     count_noon_teacher_continue=OptionsConfigItem("rules","count_noon_teacher_continue",True,BoolValidator())
+    pair_teacher_half_lessons=OptionsConfigItem("rules","pair_teacher_half_lessons",True,BoolValidator())
     merged_lessons=OptionsConfigItem("rules","merged_lessons",[])
     max_tries=RangeConfigItem("rules","max_tries",10000,RangeValidator(1000,100000))
 

@@ -180,9 +180,10 @@ class MergeLessonsMsgbox(MessageBoxBase):
         self.class_combo.setMinimumWidth(400)
         self.form_layout.addWidget(self.class_combo,0,1)
         self.form_layout.addWidget(write("并课学科：",self,QVBoxLayout()),1,0)
-        self.subject_combo=ComboBox()
+        self.subject_combo=EditableComboBox()
         self.subject_combo.setMinimumWidth(400)
         self.subject_combo.addItems(lesson_info.subject_names)
+        self.subject_combo.setCompleter(QCompleter(lesson_info.subject_names))
         self.form_layout.addWidget(self.subject_combo,1,1)
         self.viewLayout.addLayout(self.form_layout)
 
@@ -201,6 +202,9 @@ class MergeLessonsMsgbox(MessageBoxBase):
             return False
         if not subject:
             Toast.error("请选择并课学科","",parent=self,duration=2000)
+            return False
+        if subject not in lesson_info.subject_names:
+            Toast.error("并课学科不存在","",parent=self,duration=2000)
             return False
         new_key=(subject,tuple(classes))
         origin_key=merge_key(self.origin_merged) if self.origin_merged else None
@@ -497,6 +501,10 @@ class Settings(PagedPage):
         # 页面尚未构建完对应区域时直接跳过
         if self.time_banner is None:
             return
+        # 关闭“显示活动和课程时间”后时间不出现在课表中，无需弹出时间冲突警告
+        if not cfg.show_times.value:
+            self.time_banner.hide_warning()
+            return
         lesson_messages,activity_messages=self.check_time_valid()
         messages=[]
         for message in lesson_messages+activity_messages:
@@ -642,7 +650,7 @@ class Settings(PagedPage):
         for rule_type,rule_class in rule_types.items():
             item=QListWidgetItem(rule_class.name or rule_class.type)
             item.setData(Qt.UserRole,rule_type)
-            item.setToolTip(f"{rule_class.text}\n{rule_class.desc}")
+            item.setToolTip(f"规则内容：{rule_class.text.replace("|","").replace("{"," ").replace("}"," ")}\n规则描述：{rule_class.desc}")
             self.rule_type_list.addItem(item)
         self.rule_type_list.setCurrentRow(0)
         rule_body_layout.addWidget(self.rule_type_list)
@@ -707,6 +715,8 @@ class Settings(PagedPage):
         add_widget(self.forbid_noon_continuous_card,layout,0)
         self.count_noon_teacher_continue_card=SwitchSettingCard(FluentIcon.CALENDAR,"教师连堂统计跨上下午","仅影响“老师每天最多连堂”规则：是否把上午最后一节与下午第一节算作连堂",cfg.count_noon_teacher_continue)
         add_widget(self.count_noon_teacher_continue_card,layout,0)
+        self.pair_teacher_half_lessons_card=SwitchSettingCard(FluentIcon.CALENDAR,"教师单双周同节","生成时尽量把同一教师的单双周课程排在同一时段的单周和双周",cfg.pair_teacher_half_lessons)
+        add_widget(self.pair_teacher_half_lessons_card,layout,0)
         self.max_tries_card=RangeSettingCard(cfg.max_tries,FluentIcon.CANCEL,"最大尝试次数","设置自动生成时同一时间最多尝试生成多少次，如果在尝试次数内无法生成出完全满足规则的课表，则会跳过该时间，并把剩余课程放在暂存区中")
         add_widget(self.max_tries_card,layout)
 

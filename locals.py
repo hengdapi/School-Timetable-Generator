@@ -589,13 +589,34 @@ class Class:
                 self.add_lesson(time1.sin_week,subjects2[0])
                 self.add_lesson(time1.dou_week,subjects2[1])
 
+    def alias_group(self,subject:Subject)->list[Subject]:
+        """本班内与 subject 等价的学科组：A 视为 B 时，B 的组包含 A（单向）"""
+        group=[subject]
+        for alias,target in self.continue_alias.items():
+            if target==subject and alias!=subject and alias not in group:
+                group.append(alias)
+        return group
+
+    def expand_subjects(self,subjects)->list[Subject]:
+        """按原顺序把一组学科展开为等价学科组并去重"""
+        expanded=[]
+        for subject in subjects:
+            for alias in self.alias_group(subject):
+                if alias not in expanded:
+                    expanded.append(alias)
+        return expanded
+
+    def count_subject_group(self,subject:Subject,start:Time=Time(1,1),end:Time=Time(5,cfg.day_class_num))->int:
+        """统计 subject 及其等价学科在指定时间段内的课时总数"""
+        return sum(self.count_subject(alias,start,end) for alias in self.alias_group(subject))
+
     def get_continue_times(self,subject:Subject) -> int:
         """
         获取本班某学科的连堂次数
 
         “把 A 当作 B 统计连堂”规则会让本节与上一节的 A 学科都算作 B 学科
         """
-        match={subject}|{a for a,b in self.continue_alias.items() if b==subject}
+        match=set(self.alias_group(subject))
         times=0
         for time,subjects in self.timetable.items():
             if len(subjects)!=1 or subjects[0] not in match:

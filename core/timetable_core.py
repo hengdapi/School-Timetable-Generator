@@ -341,25 +341,29 @@ def _check_rule_conflicts(classes:list[Class])->list[Conflict]:
             subjects=clas.get_lessons(time)
             for rule in clas_rules:
                 if isinstance(rule,SetTimeRule):
-                    if time in rule.times and rule.subject not in subjects:
+                    if time in rule.times and not any(s in clas.alias_group(rule.subject) for s in subjects):
                         detail=f"，实际排了 {'、'.join([str(s) for s in subjects])}" if subjects else "，但该位置没有排课"
                         conflicts.append(Conflict("规则冲突",clas,time,f"规则冲突：{time} 必须排 {rule.subject}{detail}"))
                 elif isinstance(rule,AvoidTimeRule):
                     if time in rule.times:
                         for subject in subjects:
-                            if subject in rule.subjects:
+                            if subject in clas.expand_subjects(rule.subjects):
                                 conflicts.append(Conflict("规则冲突",clas,time,f"规则冲突：{subject} 不能排在 {time}"))
                 elif isinstance(rule,SetNumRule):
                     for subject in subjects:
-                        if subject in rule.subjects:
+                        if subject in clas.expand_subjects(rule.subjects):
                             num=_count_subject_at(subject,time)
                             if num>rule.number:
                                 conflicts.append(Conflict("规则冲突",clas,time,
                                     f"规则冲突：{time} 有 {num} 个班级排 {subject}（规则要求同一时间最多排 {rule.number} 节）"))
                 elif isinstance(rule,AvoidSubjectRule):
                     seen=set()
+                    subjectsA=clas.expand_subjects(rule.subjectsA)
+                    subjectsB=clas.expand_subjects(rule.subjectsB)
                     for subject in subjects:
-                        others=rule.subjectsB if subject in rule.subjectsA else rule.subjectsA if subject in rule.subjectsB else []
+                        if subject in subjectsA and subject in subjectsB:
+                            continue  # 展开后落在两侧，视为无效约束
+                        others=subjectsB if subject in subjectsA else subjectsA if subject in subjectsB else []
                         for other in others:
                             if other is subject or not other.timetable.get(time):
                                 continue
@@ -394,7 +398,7 @@ def _check_rule_conflicts(classes:list[Class])->list[Conflict]:
             if isinstance(rule,EverydaySubjectRule):
                 for subject in rule.subjects:
                     for day in range(1,6):
-                        if clas.count_subject(subject,Time(day,1),Time(day,cfg.day_class_num))==0:
+                        if clas.count_subject_group(subject,Time(day,1),Time(day,cfg.day_class_num))==0:
                             conflicts.append(Conflict("规则冲突",clas,Time(day,1),
                                 f"规则冲突：{subject} 每天至少排一次课，但 {clas} {Time(day,1).to_str(True,False)} 没有排"))
             elif isinstance(rule,SetContinueRule):
@@ -479,7 +483,7 @@ def _check_rule_conflicts(classes:list[Class])->list[Conflict]:
                 time=Time(1,1)
                 while True:
                     for clas in scope:
-                        counts[clas.name]+=clas.get_lessons(time).count(subject)
+                        counts[clas.name]+=sum(clas.get_lessons(time).count(alias) for alias in clas.alias_group(subject))
                     if max(counts.values())-min(counts.values())>1:
                         detail="，".join([f"{name} {num} 个课时" for name,num in counts.items()])
                         worst=max(scope,key=lambda c:counts[c.name])
