@@ -5,7 +5,7 @@ import time
 from PySide6.QtCore import QSize
 
 from pages.ui_widgets import *
-from core.timetable_core import save_current_plan, delete_plans
+from core.timetable_core import save_current_plan, delete_plans, export_plan, read_export_plan, import_plan, check_plan_compatible, plan_filename
 
 
 class PlanManagerMsgbox(MessageBoxBase):
@@ -37,11 +37,9 @@ class PlanManagerMsgbox(MessageBoxBase):
         self.name_input = EditableComboBox()
         self.name_input.addItems(cfg.timetable_plans.value.keys())
         self.name_input.setCompleter(QCompleter(list(cfg.timetable_plans.value.keys()), self.name_input))
-        self.name_input.setMaximumWidth(400)
         self.name_input.textChanged.connect(self.on_input_name)
         self.operation_layout.addWidget(self.name_input, 0, 1)
         self.desc_input = LineEdit()
-        self.desc_input.setMaximumWidth(400)
         self.operation_layout.addWidget(self.desc_input, 1, 1)
         self.viewLayout.addLayout(self.operation_layout)
 
@@ -59,6 +57,18 @@ class PlanManagerMsgbox(MessageBoxBase):
         self.deleteButton.clicked.connect(self.del_plan)
         self.buttonLayout.insertWidget(2, self.deleteButton)
 
+        self.importButton = PushButton("导入方案")
+        self.importButton.setIcon(FluentIcon.DOWNLOAD)
+        self.importButton.setToolTip("从方案文件（JSON）导入课程表方案")
+        self.importButton.clicked.connect(self.import_plans)
+        self.buttonLayout.insertWidget(3, self.importButton)
+
+        self.exportButton = PushButton("导出方案")
+        self.exportButton.setIcon(FluentIcon.SAVE_AS)
+        self.exportButton.setToolTip("把所选方案导出为 JSON 文件，可复制到其他电脑导入")
+        self.exportButton.clicked.connect(self.export_plans)
+        self.buttonLayout.insertWidget(4, self.exportButton)
+
         self.cancelButton.setText("关闭")
         self.cancelButton.setIcon(FluentIcon.CLOSE)
 
@@ -74,6 +84,7 @@ class PlanManagerMsgbox(MessageBoxBase):
         self.loadButton.setEnabled(bool(self.plan_list.selectedItems()))
         self.deleteButton.setEnabled(bool(self.plan_list.selectedItems()))
         self.loadButton.setEnabled(len(self.plan_list.selectedItems()) == 1)
+        self.exportButton.setEnabled(bool(self.plan_list.selectedItems()))
 
     def refresh_plans_list(self):
         self.plan_list.clear()
@@ -175,6 +186,152 @@ class PlanManagerMsgbox(MessageBoxBase):
         self.desc_input.clear()
         self.refresh_plans_list()
         Toast.success("方案删除成功", f"成功删除方案：{', '.join(plan_names)}", parent=self, duration=3000)
+
+    def export_plans(self):
+        """把所选方案导出为 JSON 文件（多选时选择目录，每个方案一个文件）"""
+        plan_names = [item.data(Qt.UserRole) for item in self.plan_list.selectedItems()]
+        if not plan_names:
+            return
+        if len(plan_names) == 1:
+            plan_name = plan_names[0]
+            filename, _ = QFileDialog.getSaveFileName(
+                self, "导出课程表方案", plan_filename(plan_name) + ".json", "课程表方案(*.json)"
+            )
+            if not filename:
+                logging.debug("用户取消导出方案")
+                return
+            try:
+                export_plan(plan_name, filename)
+            except OSError as error:
+                logging.error(f"课程表方案导出失败：{plan_name}，{error}")
+                Toast.error("方案导出失败", str(error), parent=self, duration=-1)
+                return
+            logging.info(f"课程表方案导出成功：{plan_name} -> {filename}")
+            Toast.success("方案导出成功", f"已导出方案：{plan_name}", parent=self, duration=3000)
+            return
+        directory = QFileDialog.getExistingDirectory(
+            self, f"导出 {len(plan_names)} 个课程表方案（每个方案一个 JSON 文件）", ""
+        )
+        if not directory:
+            logging.debug("用户取消批量导出方案")
+            return
+        exported, failed = [], []
+        for plan_name in plan_names:
+            filename = os.path.join(directory, plan_filename(plan_name) + ".json")
+            # 同名文件已存在时追加序号，避免批量导出时互相覆盖
+            index = 2
+            while os.path.exists(filename):
+                filename = os.path.join(directory, f"{plan_filename(plan_name)}_{index}.json")
+                index += 1
+            try:
+                export_plan(plan_name, filename)
+                exported.append(plan_name)
+            except OSError as error:
+                logging.error(f"课程表方案导出失败：{plan_name}，{error}")
+                failed.append(f"{plan_name}：{error}")
+        if failed:
+            MessageBox("部分方案导出失败", "\n".join(failed), self).exec()
+        if exported:
+            Toast.success("方案导出成功", f"成功导出 {len(exported)} 个方案", parent=self, duration=3000)
+
+    def import_plans(self):
+        """从 JSON 文件导入方案，同名方案可覆盖或在导入时自动重命名"""
+        filenames, _ = QFileDialog.getOpenFileNames(
+            self, "导入课程表方案", "", "课程表方案(*.json);;所有文件(*.*)"
+        )
+        if not filenames:
+            logging.debug("用户取消导入方案")
+            return
+        imported, failed = [], []
+        for filename in filenames:
+            base_name = os.path.basename(filename)
+            try:
+                data = read_export_plan(filename)
+            except (OSError, ValueError) as error:
+                logging.error(f"课程表方案读取失败：{filename}，{error}")
+                failed.append(f"{base_name}：文件格式不正确")
+                continue
+            try:
+                compatible = check_plan_compatible(data["classes"])
+            except Exception as error:
+                logging.error(f"课程表方案校验失败：{filename}，{error}")
+                compatible = False
+            if not compatible:
+                logging.warning(f"课程表方案与当前设置不匹配：{filename}")
+                failed.append(f"{base_name}：与当前班级、节次或学科设置不匹配")
+                continue
+            plan_name = data["name"]
+            if plan_name in cfg.timetable_plans.value:
+                old_plan = cfg.timetable_plans.value[plan_name]
+                dialog = PlanImportConflictMsgbox(plan_name, old_plan["time"], self)
+                dialog.exec()
+                if dialog.choice == "overwrite":
+                    import_plan(plan_name, data["desc"], data["time"], data["classes"], overwrite=True)
+                    imported.append(plan_name)
+                elif dialog.choice == "keep":
+                    new_name = self.unique_plan_name(plan_name)
+                    import_plan(new_name, data["desc"], data["time"], data["classes"])
+                    imported.append(new_name)
+                else:
+                    # 用户选择取消：跳过该方案，不再提示
+                    logging.info(f"用户取消导入同名方案：{plan_name}")
+            else:
+                import_plan(plan_name, data["desc"], data["time"], data["classes"])
+                imported.append(plan_name)
+        self.refresh_plans_list()
+        # 选中第一个导入的方案，方便直接加载或导出
+        if imported:
+            for row in range(self.plan_list.count()):
+                if self.plan_list.item(row).data(Qt.UserRole) == imported[0]:
+                    self.plan_list.setCurrentRow(row)
+                    break
+        if failed:
+            MessageBox("部分方案未导入", "以下方案未能导入：\n" + "\n".join(failed), self).exec()
+        if imported:
+            logging.info(f"课程表方案导入成功：{', '.join(imported)}")
+            Toast.success("方案导入成功", f"成功导入 {len(imported)} 个方案：{'、'.join(imported)}", parent=self, duration=3000)
+
+    def unique_plan_name(self, base_name: str) -> str:
+        """为导入的同名方案生成不重复的名称"""
+        index = 1
+        while True:
+            suffix = "（导入）" if index == 1 else f"（导入{index}）"
+            name = f"{base_name}{suffix}"
+            if name not in cfg.timetable_plans.value:
+                return name
+            index += 1
+
+class PlanImportConflictMsgbox(MessageBoxBase):
+    """导入方案重名时的选择：覆盖、保留两者或取消"""
+
+    def __init__(self, plan_name: str, plan_time: str, parent=None):
+        super().__init__(parent=parent)
+        self.choice = None  # "overwrite" | "keep" | None（取消）
+        subheader("方案已存在", self, self.viewLayout)
+        write(f"方案“{plan_name}”已存在（保存时间：{plan_time}）。", self, self.viewLayout, 0)
+        write("覆盖：替换该方案原有的课表\n保留两者：自动重命名后导入\n取消：跳过该方案", self, self.viewLayout, 0)
+
+        self.yesButton.setText("覆盖方案")
+        self.yesButton.setIcon(FluentIcon.SYNC)
+
+        self.keepButton = PushButton("保留两者")
+        self.keepButton.setIcon(FluentIcon.SAVE_AS)
+        self.keepButton.clicked.connect(self.keep_both)
+        self.buttonLayout.insertWidget(1, self.keepButton)
+        # 三个按钮等宽，避免中间的“保留两者”被两侧按钮挤压
+        for index in range(3):
+            self.buttonLayout.setStretch(index, 1)
+
+        self.cancelButton.setText("取消")
+        self.cancelButton.setIcon(FluentIcon.CLOSE)
+
+    def keep_both(self):
+        self.choice = "keep"
+        self.accept()
+
+    def validate(self) -> bool:
+        self.choice = "overwrite"
+        return True
 
 class ForceExchangeMsgbox(MessageBoxBase):
     def __init__(self,failed_reasons:dict[str,set[str]],conflict_lessons:set[tuple[Class,Time]], parent=None):

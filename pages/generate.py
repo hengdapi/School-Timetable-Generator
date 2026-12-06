@@ -236,7 +236,7 @@ class Generate(QFrame):
         add_widget(SeparatorWidget(orient=Qt.Vertical),self.operation_layout)
         self.manage_plan_button=PushButton()
         self.manage_plan_button.setText("管理课程表方案")
-        self.manage_plan_button.setToolTip("管理已保存的课程表方案（保存、加载、删除）")
+        self.manage_plan_button.setToolTip("管理已保存的课程表方案（保存、加载、删除、导入、导出）")
         self.manage_plan_button.setIcon(FluentIcon.LIBRARY)
         self.manage_plan_button.setFixedSize(160,40)
         self.manage_plan_button.clicked.connect(self.manage_plan)
@@ -253,27 +253,12 @@ class Generate(QFrame):
         # 第二行：临时课表入口、调课类型、导出配色说明
         self.temp_button=DropDownPushButton()
         self.temp_button.setText("临时课表")
-        self.temp_button.setToolTip("以保存的课程表方案为基准临时调课：左键拖动=暂时调课（黄），右键拖动=永久调课（橙），双击课程=代课（绿）")
+        self.temp_button.setToolTip("以保存的课程表方案为基准临时调课：左键拖动=暂时调课，右键拖动=永久调课，双击课程=代课")
         self.temp_button.setIcon(FluentIcon.CALENDAR)
         self.temp_button.setFixedSize(160,40)
         self.temp_button.pressed.connect(self.rebuild_temp_menu)
         self.rebuild_temp_menu()
         add_widget(self.temp_button,self.temp_operation_layout,10)
-
-        self.temp_controls=QWidget(self)
-        temp_controls_layout=QHBoxLayout(self.temp_controls)
-        temp_controls_layout.setContentsMargins(0,0,0,0)
-        temp_controls_layout.setSpacing(10)
-        temp_controls_layout.addWidget(BodyLabel("调整类型：",self.temp_controls))
-        self.temp_kind_temp=RadioButton("暂时调课（左键拖动）")
-        self.temp_kind_perm=RadioButton("永久调课（右键拖动）")
-        self.temp_kind_temp.setChecked(True)
-        self.temp_kind_temp.clicked.connect(lambda:self.set_temp_kind("temp"))
-        self.temp_kind_perm.clicked.connect(lambda:self.set_temp_kind("permanent"))
-        temp_controls_layout.addWidget(self.temp_kind_temp)
-        temp_controls_layout.addWidget(self.temp_kind_perm)
-        self.temp_controls.hide()
-        add_widget(self.temp_controls,self.temp_operation_layout,20)
 
         self.temp_legend_label=BodyLabel("导出配色：",self)
         self.temp_legend=make_temp_legend(self)
@@ -1539,10 +1524,6 @@ class Generate(QFrame):
     def set_temp_kind(self,kind:str):
         """切换本次调整的调课类型（暂时/永久），影响之后的每次手动调课"""
         self.temp_change_kind=kind
-        if kind=="permanent":
-            self.temp_kind_perm.setChecked(True)
-        else:
-            self.temp_kind_temp.setChecked(True)
         logging.debug(f"临时课表调课类型：{'永久' if kind=='permanent' else '暂时'}调课")
 
     def rebuild_temp_menu(self):
@@ -1581,14 +1562,12 @@ class Generate(QFrame):
         if not hasattr(self,"generate_school_action"):
             return
         if self.temp_mode:
-            for action in (self.generate_school_action,self.generate_grade_action,self.generate_class_action,self.generate_custom_action,
-                           self.clear_school_action,self.clear_grade_action,self.clear_class_action,self.clear_custom_action):
-                action.setEnabled(False)
+            self.generate_button.setEnabled(False)
+            self.clear_button.setEnabled(False)
             self.manage_plan_button.setEnabled(False)
         else:
-            for action in (self.generate_school_action,self.generate_custom_action,
-                           self.clear_school_action,self.clear_custom_action):
-                action.setEnabled(True)
+            self.generate_button.setEnabled(True)
+            self.clear_button.setEnabled(True)
             self.manage_plan_button.setEnabled(True)
 
     def enter_temp_mode(self,plan_name:str):
@@ -1617,9 +1596,12 @@ class Generate(QFrame):
             self.temp_baseline_plan=plan
             self.temp_changes.clear()
             self.substitutions.clear()
-            self.temp_change_kind="temp"
-            self.temp_kind_temp.setChecked(True)
-            self.temp_controls.show()
+            self.set_temp_kind("temp")
+            Toast.info(
+                "临时课表已开启",
+                "左键拖动=暂时调课，右键拖动=永久调课，双击课程=代课；导出时按类型标色",
+                parent=self, duration=-1
+            )
             self.temp_legend_label.show()
             self.temp_legend.show()
             self.temp_button.setText("临时课表（开）")
@@ -1651,11 +1633,10 @@ class Generate(QFrame):
         self.temp_baseline_plan={}
         self.temp_changes.clear()
         self.substitutions.clear()
-        self.temp_controls.hide()
         self.temp_legend_label.hide()
         self.temp_legend.hide()
         self.temp_button.setText("临时课表")
-        self.temp_button.setToolTip("以保存的课程表方案为基准临时调课：左键拖动=暂时调课（黄），右键拖动=永久调课（橙），双击课程=代课（绿）")
+        self.temp_button.setToolTip("以保存的课程表方案为基准临时调课：左键拖动=暂时调课，右键拖动=永久调课，双击课程=代课")
         if had_changes:
             lesson_info.saved=False
         self.update_temp_actions()
@@ -1749,11 +1730,11 @@ class Generate(QFrame):
                 item.setBackground(color)
                 substitution=self.substitutions.get((clas.name,str(curr_time)))
                 if substitution:
-                    item.setToolTip("代课："+"、".join(substitution.values())+"（导出标绿）")
+                    item.setToolTip("代课："+"、".join(substitution.values()))
                 elif color==colors["perm"]:
-                    item.setToolTip("永久调课（导出标橙）")
+                    item.setToolTip("永久调课")
                 else:
-                    item.setToolTip("暂时调课（导出标黄）")
+                    item.setToolTip("暂时调课")
 
     def edit_substitution(self,row:int,col:int):
         """双击班级课表的课程：设置/取消代课老师"""

@@ -5,6 +5,7 @@
 
 from core.generate_core import check,check_exchange
 from core.rules import *
+import time
 
 
 # ==================== 调课检查 ====================
@@ -569,6 +570,9 @@ def restore_timetables(snapshot:tuple,changed:dict[str,set[Time]]|None=None):
     for class_name in changed_classes:  # 先清空，再按快照重新排课
         clas=lesson_info.classes.get(class_name)
         if clas is not None:
+            # 教师课表也要同步清干净，避免旧条目与快照课程叠加
+            for teacher in lesson_info.teachers.values():
+                teacher.clear_lessons(clas)
             clas.reset()
     for class_name in changed_classes:
         clas=lesson_info.classes.get(class_name)
@@ -644,9 +648,17 @@ class TimetableHistory:
 
 
 # ==================== 课程表方案存取 ====================
+# 方案导出文件的类型标识与版本，导入时据此区分“方案导出文件”和直接复制的方案文件
+PLAN_EXPORT_TYPE="School-Timetable-Generator-Plan"
+PLAN_EXPORT_VERSION=1
+
+def plan_filename(plan_name:str)->str:
+    """把方案名转换为安全的文件名（过滤 Windows 文件名非法字符）"""
+    return plan_name.translate(str.maketrans({'\\':'_','/':'_',':':'_','*':'_','?':'_','"':'_','<':'_','>':'_','|':'_'}))
+
 def plan_file_path(plan_name:str)->str:
-    """按方案名生成不重复的方案文件路径（过滤 Windows 文件名非法字符）"""
-    filename=plan_name.translate(str.maketrans({'\\':'_','/':'_',':':'_','*':'_','?':'_','"':'_','<':'_','>':'_','|':'_'}))
+    """按方案名生成不重复的方案文件路径"""
+    filename=plan_filename(plan_name)
     plan_dir=os.path.join(appdata,"timetable_plans")
     while os.path.exists(os.path.join(plan_dir,filename+".json")):
         filename+="_"
@@ -670,11 +682,18 @@ def read_plan_file(filename:str)->dict:
 
 def check_plan_compatible(plan:dict)->bool:
     """检查方案是否与当前设置匹配（班级、节次、学科都存在）"""
+    if not isinstance(plan,dict):
+        return False
     for class_name,timetable in plan.items():
-        if class_name not in lesson_info.class_names:
+        if class_name not in lesson_info.class_names or not isinstance(timetable,dict):
             return False
         for time_str,subjects in timetable.items():
-            if Time(string=time_str).lesson>cfg.day_class_num:
+            try:
+                if Time(string=time_str).lesson>cfg.day_class_num:
+                    return False
+            except Exception:
+                return False
+            if not isinstance(subjects,list):
                 return False
             for subject_name in subjects:
                 if subject_name not in lesson_info.subjects:
@@ -683,6 +702,12 @@ def check_plan_compatible(plan:dict)->bool:
 
 def apply_plan(plan:dict):
     """把方案中的课表应用到当前课表（调用前应先用 check_plan_compatible 校验）"""
+    # 方案是整体替换：先清掉教师课表里的全部旧条目，避免之前异常状态残留的重复课程
+    for teacher in lesson_info.teachers.values():
+        teacher.clear_lessons()
+    for class_name,clas in lesson_info.classes.items():
+        if class_name not in plan:
+            clas.reset()  # 方案里没有的班级也要清空，否则会残留上一份课表
     for class_name,timetable in plan.items():
         clas=lesson_info.classes[class_name]
         clas.reset()
@@ -701,6 +726,56 @@ def delete_plans(plan_names:list[str]):
             os.remove(filename)
         del cfg.timetable_plans.value[plan_name]
     save_settings()
+
+def export_plan(plan_name:str,filename:str):
+    """把已保存的方案导出为 JSON 文件（附带方案名称、描述和保存时间，便于换机后导入）"""
+    plan_info=cfg.timetable_plans.value[plan_name]
+    data={"type":PLAN_EXPORT_TYPE,"version":PLAN_EXPORT_VERSION,"name":plan_name,
+          "desc":plan_info["desc"],"time":plan_info["time"],
+          "classes":read_plan_file(plan_info["filename"])}
+    with open(filename,"w",encoding="utf-8") as f:
+        json.dump(data,f,ensure_ascii=False,indent=2)
+    logging.info(f"课程表方案已导出：{plan_name} -> {filename}")
+
+def read_export_plan(filename:str)->dict:
+    """读取要导入的方案文件，返回 {"name","desc","time","classes"}
+
+    兼容两种格式：本程序导出的方案文件，以及直接复制出来的方案 JSON（仅含班级课表）。
+    文件格式不正确时抛出 ValueError。
+    """
+    with open(filename,"r",encoding="utf-8") as f:
+        data=json.load(f)
+    if not isinstance(data,dict):
+        raise ValueError("方案文件格式不正确")
+    if data.get("type")==PLAN_EXPORT_TYPE:
+        classes=data.get("classes")
+        name=data.get("name") or ""
+        desc=data.get("desc") or ""
+        plan_time=data.get("time") or ""
+    else:
+        # 直接复制的内部方案文件：整个文件就是班级课表
+        classes=data
+        name=os.path.splitext(os.path.basename(filename))[0]
+        desc=""
+        plan_time=""
+    if not isinstance(classes,dict):
+        raise ValueError("方案文件格式不正确")
+    if not classes:
+        raise ValueError("方案文件中没有课程表数据")
+    name=str(name).strip() or os.path.splitext(os.path.basename(filename))[0]
+    plan_time=plan_time or time.strftime("%Y-%m-%d %H:%M:%S",time.localtime())
+    return {"name":name,"desc":str(desc),"time":plan_time,"classes":classes}
+
+def import_plan(plan_name:str,plan_desc:str,plan_time:str,classes:dict,overwrite:bool=False)->str:
+    """把导入的课表写入方案目录并登记到配置，返回方案文件路径"""
+    filename=cfg.timetable_plans.value.get(plan_name,{}).get("filename") if overwrite else None
+    filename=filename or plan_file_path(plan_name)
+    cfg.timetable_plans.value[plan_name]={"desc":plan_desc,"time":plan_time,"filename":filename}
+    save_settings()
+    with open(filename,"w",encoding="utf-8") as f:
+        json.dump(classes,f,ensure_ascii=False)
+    logging.info(f"课程表方案已导入：{plan_name} -> {filename}")
+    return filename
 
 
 # ==================== 课程查询 ====================

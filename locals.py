@@ -383,13 +383,23 @@ class Teacher:
                 conflict_lessons.add((conflict_class,conflict_time))
         return False
 
-    def remove_lesson(self,time:Time,clas:Class|None=None):
+    def remove_lesson(self,time:Time,clas:Class|None=None,subject:Subject|None=None):
         """
-        移除教师在特定时间上的课程
+        移除教师在特定时间上的课程；clas / subject 为 None 时表示不限
         """
-        for lessons in self.timetable[time]:
-            if lessons[0]==clas or not clas:
-                self.timetable[time].remove(lessons)
+        # 不能用 for 循环里边遍历边 remove，否则相邻的匹配项会被跳过
+        self.timetable[time][:]=[
+            lesson for lesson in self.timetable[time]
+            if not ((clas is None or lesson[0]==clas) and (subject is None or lesson[1]==subject))
+        ]
+
+    def clear_lessons(self,clas:Class|None=None):
+        """清除教师课表中的全部课程（或只清除某个班级的），用于整体重置时清理残留"""
+        for lessons in self.timetable.values():
+            if clas is None:
+                lessons.clear()
+            else:
+                lessons[:]=[lesson for lesson in lessons if lesson[0]!=clas]
 
     @property
     def timetable_dataframe(self)->pd.DataFrame:
@@ -439,8 +449,10 @@ class Subject:
         self.timetable[time].append(clas)
 
     def remove_lesson(self,clas:Class,time:Time):
-        self.time_list[time]-=1
-        self.timetable[time].remove(clas)
+        # 容忍异常状态下学科侧记录已经缺失的情况，避免重置/加载方案时中断
+        self.time_list[time]=max(0,self.time_list[time]-1)
+        if clas in self.timetable[time]:
+            self.timetable[time].remove(clas)
 
     def timetable_dataframe(self,class_scope:list[Class]) -> pd.DataFrame:
         data=copy.deepcopy(table_style())
@@ -495,7 +507,12 @@ class Class:
     def reset(self):
         for day in range(1,6):
             for lesson in range(1,cfg.day_class_num+1):
-                self.remove_lesson(Time(day,lesson))
+                time=Time(day,lesson)
+                # 异常状态下一个格可能残留超过两门课，循环清到空，避免漏掉教师的旧条目
+                for _ in range(len(self.timetable.get(time,[]))+1):
+                    if not self.get_lessons(time):
+                        break
+                    self.remove_lesson(time)
 
     def get_teachers(self,subject:Subject)->list[Teacher]:
         """获取该学科的全部任课老师（联合授课时可能有多位）"""
@@ -521,11 +538,11 @@ class Class:
         return self.left_subjects.count(subject)
 
     def add_lesson(self,time:Time,subject:Subject):
-        if subject in self.half_subjects and time.all:
-            if not self.get_lessons(time):
-                time=time.sin_week
-            else:
-                time=time.dou_week
+        if time.all:
+            existing=self.get_lessons(time)
+            # 格子里已有一门课，说明是单双周配对；即使学科未标记“单双周”，新增的也应是双周
+            if subject in self.half_subjects or len(existing)==1:
+                time=time.sin_week if not existing else time.dou_week
         logging.debug(f"在 {self.name} 的 {time} 安排 {subject}")
         # 联合授课：这一节课要同时占用所有任课老师的时间
         for teacher in self.get_teachers(subject):
@@ -536,7 +553,10 @@ class Class:
         else:
             self.timetable[time]=[subject]
         subject.add_lesson(self,time)
-        self.left_subjects.remove(subject)
+        if subject in self.left_subjects:
+            self.left_subjects.remove(subject)
+        else:
+            logging.warning(f"{self} 暂存区没有 {subject}，添加课程时跳过移除")
 
     def remove_lesson(self,time:Time):
         subjects=self.get_lessons(time)
@@ -554,8 +574,10 @@ class Class:
             else:
                 return
             logging.debug(f"删除 {self} {time} 的 {subject}")
+            # 按 (班级, 学科) 清除该位置的所有周次槽位，避免残留旧条目在下次加载时叠加
             for teacher in self.get_teachers(subject):
-                teacher.remove_lesson(time,self)
+                for week_time in (time.all_week,time.sin_week,time.dou_week):
+                    teacher.remove_lesson(week_time,self,subject)
             time=time.all_week
             self.timetable[time].remove(subject)
             subject.remove_lesson(self,time)

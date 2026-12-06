@@ -1,9 +1,55 @@
 # coding=utf-8
+import json
 import shutil
 
 from core.rules import *
 from pages.timeline import TimelineEditor
 from pages.ui_widgets import *
+
+# 导入设置时可按模块（或模块中的单项）选择要恢复的内容
+SETTINGS_IMPORT_MODULES = [
+    ("课程信息", [
+        ("学科", cfg.subjects_info),
+        ("班级课程与课时", cfg.lessons_info),
+        ("任课教师", cfg.teachers_info),
+        ("年级与班级", cfg.grades_info),
+    ]),
+    ("课程数量", [
+        ("每天上午上课数量", cfg.morning_class_num),
+        ("每天下午上课数量", cfg.afternoon_class_num),
+    ]),
+    ("表格样式", [
+        ("学校名称", cfg.school_name),
+        ("显示教师姓名", cfg.show_teachers),
+        ("显示活动信息", cfg.show_activities),
+        ("显示活动和课程时间", cfg.show_times),
+        ("文字字体", cfg.text_font),
+        ("文字大小", cfg.text_size),
+    ]),
+    ("排课规则", [
+        ("排课规则列表", cfg.rules),
+    ]),
+    ("并课设置", [
+        ("并课列表", cfg.merged_lessons),
+    ]),
+    ("功能设置", [
+        ("减少教师连堂", cfg.reduce_continue),
+        ("平均分配课程", cfg.average_subjects),
+        ("允许跨上下午连堂", cfg.allow_noon_continuous),
+        ("教师连堂统计跨上下午", cfg.count_noon_teacher_continue),
+        ("教师单双周同节", cfg.pair_teacher_half_lessons),
+        ("最大尝试次数", cfg.max_tries),
+    ]),
+    ("活动时间", [
+        ("课程与活动时间", cfg.lessons_time),
+        ("默认课程时长", cfg.default_duration),
+        ("时间轴显示范围", cfg.timeline_range),
+        ("活动列表", cfg.activity_info),
+    ]),
+]
+
+# 这些模块作为整体导入，不拆成单项勾选
+SETTINGS_IMPORT_WHOLE_MODULES = {"课程信息"}
 
 class RuleMessageBox(MessageBoxBase):
     def __init__(self,parent=None,edit=False,rule:Rule=None,default_type:str=None):
@@ -223,6 +269,83 @@ class MergeLessonsMsgbox(MessageBoxBase):
 
     def validate(self) -> bool:
         return self.check()
+
+
+class ImportSettingsMsgbox(MessageBoxBase):
+    """导入设置时，用树形复选框选择要恢复的模块或其中的具体设置项"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent=parent)
+        self.selected_items = []  # [(ConfigItem, 显示名称)]
+        subheader("选择要导入的设置", self, self.viewLayout)
+        write("勾选要导入的模块或具体设置项，未勾选的内容保持当前设置不变。", self, self.viewLayout, 0)
+        write("展开模块可只导入其中的部分设置。", self, self.viewLayout, 0)
+        self.tree = TreeWidget()
+        self.tree.setHeaderHidden(True)
+        self.tree.setFixedSize(680, 440)
+        for module_name, items in SETTINGS_IMPORT_MODULES:
+            top_item = QTreeWidgetItem(self.tree)
+            top_item.setText(0, module_name)
+            top_item.setFlags(top_item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            top_item.setCheckState(0, Qt.CheckState.Checked)
+            if module_name in SETTINGS_IMPORT_WHOLE_MODULES:
+                # 整体导入的模块不展开，勾选或取消即同时作用于该模块的全部内容
+                top_item.setData(0, Qt.ItemDataRole.UserRole, items)
+                top_item.setToolTip(0, "该模块作为整体导入：包含学科、班级课程与课时、任课教师和年级")
+                continue
+            for label, item in items:
+                child_item = QTreeWidgetItem(top_item)
+                child_item.setText(0, label)
+                child_item.setFlags(child_item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                child_item.setCheckState(0, Qt.CheckState.Checked)
+                child_item.setData(0, Qt.ItemDataRole.UserRole, item)
+            top_item.setExpanded(True)
+        self.tree.itemChanged.connect(self.on_item_changed)
+        add_widget(self.tree, self.viewLayout, 0)
+
+        self.yesButton.setText("导入所选设置")
+        self.yesButton.setIcon(FluentIcon.DOWNLOAD)
+        self.cancelButton.setText("取消")
+        self.cancelButton.setIcon(FluentIcon.CLOSE)
+
+    def on_item_changed(self, item, column):
+        """勾选模块时同步其下所有设置项，勾选设置项时同步模块的三态"""
+        self.tree.blockSignals(True)
+        if item.parent() is None:
+            state = item.checkState(0)
+            for index in range(item.childCount()):
+                item.child(index).setCheckState(0, state)
+        else:
+            parent = item.parent()
+            states = {parent.child(index).checkState(0) for index in range(parent.childCount())}
+            if states == {Qt.CheckState.Checked}:
+                parent.setCheckState(0, Qt.CheckState.Checked)
+            elif states == {Qt.CheckState.Unchecked}:
+                parent.setCheckState(0, Qt.CheckState.Unchecked)
+            else:
+                parent.setCheckState(0, Qt.CheckState.PartiallyChecked)
+        self.tree.blockSignals(False)
+
+    def validate(self) -> bool:
+        self.selected_items = []
+        root = self.tree.invisibleRootItem()
+        for index in range(root.childCount()):
+            module_item = root.child(index)
+            if module_item.childCount() == 0:
+                # 整体导入的模块：勾选时一次性选中模块内的全部设置
+                if module_item.checkState(0) == Qt.CheckState.Checked:
+                    for label, item in module_item.data(0, Qt.ItemDataRole.UserRole) or []:
+                        self.selected_items.append((item, f"{module_item.text(0)}·{label}"))
+                continue
+            for child_index in range(module_item.childCount()):
+                child_item = module_item.child(child_index)
+                if child_item.checkState(0) == Qt.CheckState.Checked:
+                    label = f"{module_item.text(0)}·{child_item.text(0)}"
+                    self.selected_items.append((child_item.data(0, Qt.ItemDataRole.UserRole), label))
+        if not self.selected_items:
+            Toast.error("请至少选择一项设置", "", parent=self, duration=2000)
+            return False
+        return True
 
 
 class Settings(PagedPage):
@@ -548,17 +671,95 @@ class Settings(PagedPage):
         logging.info("设置导出成功")
 
     def import_settings(self):
-        global cfg
         filename,_=QFileDialog.getOpenFileName(self,"导入设置","","JSON 文件(*.json)")
         if not filename:
             logging.debug("用户取消导入设置")
             return
         logging.info(f"导入设置文件: {filename}")
-        shutil.copy2(filename,settings_file)
-        Toast.success("成功导入设置",f"已导入{filename}",parent=self,duration=3000)
+        try:
+            with open(filename,"r",encoding="utf-8") as f:
+                data=json.load(f)
+            if not isinstance(data,dict):
+                raise ValueError("设置文件格式不正确")
+        except (OSError,ValueError) as error:
+            logging.error(f"设置文件读取失败：{error}")
+            Toast.error("设置文件读取失败","请选择本软件导出的设置文件",parent=self,duration=-1)
+            return
+
+        dialog=ImportSettingsMsgbox(self)
+        if not dialog.exec():
+            logging.debug("用户取消选择导入内容")
+            return
+
+        selected={id(item) for item,_ in dialog.selected_items}
+        def effective(item):
+            """导入后该项最终生效的值：勾选且文件中存在就用文件值，否则保持当前值"""
+            if id(item) in selected:
+                section=data.get(item.group)
+                if isinstance(section,dict) and item.name in section:
+                    return section[item.name]
+            return item.value
+
+        # 按导入后的课程信息校验排课规则与并课设置，避免重启后残留无效配置
+        lessons=effective(cfg.lessons_info)
+        subjects=effective(cfg.subjects_info)
+        teachers=effective(cfg.teachers_info)
+        class_names=[]
+        if isinstance(lessons,list):
+            for entry in lessons:
+                if isinstance(entry,dict) and entry.get("班级"):
+                    class_names.append(entry["班级"])
+        subject_names=[name for name in subjects if isinstance(name,str)] if isinstance(subjects,list) else []
+        teacher_names=set()
+        if isinstance(teachers,list):
+            for name in teachers:
+                teacher_names.update(split_teacher_names(name))
+        # 班级课程里出现的老师会在启动时自动补进教师名单，校验时一并算作有效
+        if isinstance(lessons,list):
+            for entry in lessons:
+                if not isinstance(entry,dict):
+                    continue
+                for key,value in entry.items():
+                    if key.endswith(" - 任课老师"):
+                        teacher_names.update(split_teacher_names(value))
+        try:
+            day_class_num=int(effective(cfg.morning_class_num))+int(effective(cfg.afternoon_class_num))
+        except (TypeError,ValueError):
+            day_class_num=cfg.day_class_num
+
+        errors=validate_rules(effective(cfg.rules),class_names,subject_names,teacher_names,day_class_num)
+        errors+=validate_merged_lessons(effective(cfg.merged_lessons),class_names,subject_names)
+        if errors:
+            message="导入后以下排课规则或并课设置将无法正常使用：\n"+"\n".join(errors[:10])
+            if len(errors)>10:
+                message+=f"\n……共 {len(errors)} 处问题"
+            message+="\n\n请勾选与该课程信息匹配的排课规则和并课设置，或取消勾选课程信息后重试。"
+            MessageBox("无法导入所选设置",message,self).exec()
+            logging.warning(f"导入设置校验失败：{'；'.join(errors[:10])}")
+            return
+
+        applied,skipped=0,[]
+        for item,label in dialog.selected_items:
+            section=data.get(item.group)
+            if isinstance(section,dict) and item.name in section:
+                item.deserializeFrom(section[item.name])
+                applied+=1
+            else:
+                skipped.append(label)
+        if not applied:
+            Toast.error("没有可导入的设置","所选内容在文件中均不存在",parent=self,duration=-1)
+            logging.warning("导入设置失败：所选内容在文件中均不存在")
+            return
+        save_settings()
+        logging.info(f"设置导入成功，共导入 {applied} 项")
+        if skipped:
+            logging.warning(f"以下设置项在文件中不存在，已跳过：{'、'.join(skipped)}")
+        message=f"共导入 {applied} 项设置"
+        if skipped:
+            message+=f"，另有 {len(skipped)} 项在文件中不存在"
+        Toast.success("成功导入所选设置",message,parent=self,duration=3000)
         Toast.info("应用将自动重启以使设置生效","",parent=self,duration=1500)
         logging.info("设置导入成功，准备重启应用")
-        cfg=load_settings()
         restart_app(1500)
 
     def __init__(self,parent=None):
@@ -789,6 +990,7 @@ class Settings(PagedPage):
         io_layout.setContentsMargins(20,16,20,16)
         subheader("设置文件包含什么",self.io_card,io_layout,10)
         write("settings.json 里保存着课程信息（班级、学科、任课老师）、年级、排课规则、功能开关与表格样式。",self.io_card,io_layout,0)
+        write("导入时可选择只恢复“课程信息、课程数量、表格样式、排课规则、并课设置、功能设置、活动时间”中的任意部分，未勾选的设置保持不变。",self.io_card,io_layout,0)
         add_widget(self.io_card,layout)
 
         layout.addStretch(1)

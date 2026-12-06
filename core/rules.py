@@ -361,6 +361,122 @@ def get_rule(**kwargs)->Rule:
     del kwargs["type"]
     return rule_types[rule_type](**kwargs)
 
+def _valid_time_value(value:str,day_class_num:int)->bool:
+    """判断规则中的时间字符串能否正常解析且在课程节次范围内"""
+    if not isinstance(value,str):
+        return False
+    try:
+        time=Time(string=value)
+    except Exception:
+        return False
+    return 1<=time.lesson<=day_class_num
+
+def validate_rules(rules,class_names:list[str],subject_names:list[str],teacher_names:list[str],day_class_num:int)->list[str]:
+    """校验排课规则能否在给定课程信息下正常加载，返回问题说明列表"""
+    if not rules:
+        return []
+    if not isinstance(rules,list):
+        return ["排课规则列表格式不正确"]
+    errors=[]
+    classes=set(class_names)
+    subjects=set(subject_names)
+    teachers=set(teacher_names)
+    for index,rule_data in enumerate(rules,1):
+        if not isinstance(rule_data,dict):
+            errors.append(f"第{index}条规则：格式不正确")
+            continue
+        rule_class=rule_types.get(rule_data.get("type"))
+        if rule_class is None:
+            errors.append(f"第{index}条规则：未知的规则类型“{rule_data.get('type')}”")
+            continue
+        title=f"第{index}条规则（{rule_class.name}）"
+        scope=rule_data.get("scope")
+        if not isinstance(scope,list) or not scope:
+            errors.append(f"{title}：未指定适用班级")
+        else:
+            missing=[name for name in scope if name not in classes]
+            if missing:
+                errors.append(f"{title}：引用了不存在的班级“{missing[0]}”")
+        for arg_name,arg in rule_class.args.items():
+            if arg_name not in rule_data:
+                errors.append(f"{title}：缺少参数“{arg_name}”")
+                continue
+            value=rule_data[arg_name]
+            if arg.type=="int":
+                if not isinstance(value,int) or isinstance(value,bool):
+                    errors.append(f"{title}：参数“{arg_name}”应为数字")
+                continue
+            values=value if arg.type=="multi" else [value]
+            if not isinstance(values,list):
+                errors.append(f"{title}：参数“{arg_name}”格式不正确")
+                continue
+            if arg_name=="times":
+                bad=[item for item in values if not _valid_time_value(item,day_class_num)]
+                if bad:
+                    errors.append(f"{title}：时间“{bad[0]}”无效")
+            elif arg_name.startswith("subject"):
+                bad=[item for item in values if not isinstance(item,str) or item not in subjects]
+                if bad:
+                    errors.append(f"{title}：学科“{bad[0]}”不存在")
+            elif arg_name.startswith("teacher"):
+                bad=[item for item in values if not isinstance(item,str) or item not in teachers]
+                if bad:
+                    errors.append(f"{title}：教师“{bad[0]}”不存在")
+        # 与规则自身的 validate() 对应：互斥列表不能重叠，等价学科不能相同
+        rule_type=rule_data.get("type")
+        if rule_type=="avoid_subject":
+            first=rule_data.get("subjectsA") if isinstance(rule_data.get("subjectsA"),list) else []
+            second=rule_data.get("subjectsB") if isinstance(rule_data.get("subjectsB"),list) else []
+            overlap={name for name in first if isinstance(name,str)}&{name for name in second if isinstance(name,str)}
+            if overlap:
+                errors.append(f"{title}：两个学科列表都包含“{next(iter(overlap))}”")
+        elif rule_type=="avoid_teacher":
+            first=rule_data.get("teachersA") if isinstance(rule_data.get("teachersA"),list) else []
+            second=rule_data.get("teachersB") if isinstance(rule_data.get("teachersB"),list) else []
+            overlap={name for name in first if isinstance(name,str)}&{name for name in second if isinstance(name,str)}
+            if overlap:
+                errors.append(f"{title}：两个教师列表都包含“{next(iter(overlap))}”")
+        elif rule_type=="continue_alias":
+            if rule_data.get("subjectA")==rule_data.get("subjectB"):
+                errors.append(f"{title}：两个学科不能相同")
+    return errors
+
+def validate_merged_lessons(merged_lessons,class_names:list[str],subject_names:list[str])->list[str]:
+    """校验并课设置能否在给定课程信息下正常加载，返回问题说明列表"""
+    if not merged_lessons:
+        return []
+    if not isinstance(merged_lessons,list):
+        return ["并课设置格式不正确"]
+    errors=[]
+    classes=set(class_names)
+    subjects=set(subject_names)
+    used={}  # (学科, 班级) -> 已出现的并课组序号
+    for index,merged_lesson in enumerate(merged_lessons,1):
+        title=f"第{index}组并课"
+        if not isinstance(merged_lesson,(list,tuple)) or len(merged_lesson)!=2:
+            errors.append(f"{title}：格式不正确")
+            continue
+        subject,merged_classes=merged_lesson
+        if not isinstance(subject,str) or subject not in subjects:
+            errors.append(f"{title}：学科“{subject}”不存在")
+            continue
+        if not isinstance(merged_classes,(list,tuple)) or len(merged_classes)<2:
+            errors.append(f"{title}：至少需要选择2个班级")
+            continue
+        if len(set(merged_classes))!=len(merged_classes):
+            errors.append(f"{title}：存在重复班级")
+        missing=[name for name in merged_classes if name not in classes]
+        if missing:
+            errors.append(f"{title}：引用了不存在的班级“{missing[0]}”")
+            continue
+        for class_name in merged_classes:
+            key=(subject,class_name)
+            if key in used:
+                errors.append(f"{title}：与第{used[key]}组并课的班级“{class_name}”重复")
+            else:
+                used[key]=index
+    return errors
+
 def apply_rules():
     """
     按 cfg.rules 重新应用全部规则到班级对象上（可重复调用）
