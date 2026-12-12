@@ -1,4 +1,5 @@
-# coding:utf-8
+from __future__ import annotations
+
 from collections import deque
 from typing import Union
 
@@ -184,6 +185,10 @@ class NavigationPushButton(NavigationWidget):
     def _canDrawIndicator(self):
         return self.isSelected
 
+    def _iconXOffset(self):
+        """icon 单独的 x 轴偏移量（不影响文字位置），子类可重写以微调 icon 位置"""
+        return 0
+
     def paintEvent(self, e):
         painter = QPainter(self)
         painter.setRenderHints(
@@ -222,7 +227,7 @@ class NavigationPushButton(NavigationWidget):
             painter.setBrush(QColor(c, c, c, 6 if self.isAboutSelected else 10))
             painter.drawRoundedRect(self.rect(), 5, 5)
 
-        drawIcon(self._icon, painter, QRectF(11.5 + pl, 10, 16, 16))
+        drawIcon(self._icon, painter, QRectF(11.5 + pl + self._iconXOffset(), 10, 16, 16))
 
         # draw text
         if self.isCompacted:
@@ -438,7 +443,7 @@ class NavigationTreeItem(NavigationPushButton):
         painter.rotate(self.arrowAngle)
         FIF.ARROW_DOWN.render(painter, QRectF(-5, -5, 9.6, 9.6))
 
-    def treeWidget(self) -> "NavigationTreeWidget":
+    def treeWidget(self) -> NavigationTreeWidget:
         return self.parent()
 
     def getArrowAngle(self):
@@ -535,11 +540,14 @@ class NavigationTreeWidget(NavigationTreeWidgetBase):
         self._rememberExpandState = False
         self._wasExpanded = False
 
-        self.itemWidget = NavigationTreeItem(icon, text, isSelectable, self)
+        self.itemWidget = self._createItemWidget(icon, text, isSelectable)
         self.vBoxLayout = QVBoxLayout(self)
         self.expandAni = QPropertyAnimation(self, b"geometry", self)
 
         self.__initWidget()
+
+    def _createItemWidget(self, icon, text, isSelectable):
+        return NavigationTreeItem(icon, text, isSelectable, self)
 
     def __initWidget(self):
         self.vBoxLayout.setSpacing(4)

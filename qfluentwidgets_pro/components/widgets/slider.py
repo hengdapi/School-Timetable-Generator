@@ -238,12 +238,14 @@ class ClickableSlider(QSlider):
     def mousePressEvent(self, e: QMouseEvent):
         super().mousePressEvent(e)
 
-        if self.orientation() == Qt.Horizontal:
-            value = int(e.pos().x() / self.width() * self.maximum())
-        else:
-            value = int((self.height() - e.pos().y()) / self.height() * self.maximum())
-
-        self.setValue(value)
+        option = QStyleOptionSlider()
+        self.initStyleOption(option)
+        horizontal = self.orientation() == Qt.Horizontal
+        pos = e.position().toPoint().x() if horizontal else e.position().toPoint().y()
+        span = max(1, (self.width() if horizontal else self.height()) - 1)
+        self.setValue(QStyle.sliderValueFromPosition(
+            self.minimum(), self.maximum(), pos, span, option.upsideDown
+        ))
         self.clicked.emit(self.value())
 
 
@@ -523,30 +525,26 @@ class RangeSlider(QWidget):
         return self._orientation
 
     def setMinimum(self, value: int):
-        self._minimum = value
-        self._minValue = max(self._minValue, value)
-        self._maxValue = max(self._maxValue, self._minValue + self._gap)
-        self._adjustHandles()
+        self.setRange(value, max(value, self._maximum))
 
     def minimum(self) -> int:
         return self._minimum
 
     def setMaximum(self, value: int):
-        self._maximum = value
-        self._maxValue = min(self._maxValue, value)
-        self._minValue = min(self._minValue, self._maxValue - self._gap)
-        self._adjustHandles()
+        self.setRange(min(value, self._minimum), value)
 
     def maximum(self) -> int:
         return self._maximum
 
     def setRange(self, min_val: int, max_val: int):
+        if min_val > max_val:
+            raise ValueError("minimum exceeds maximum")
         self._minimum = min_val
         self._maximum = max_val
-        self._minValue = max(self._minValue, min_val)
-        self._maxValue = min(self._maxValue, max_val)
-        self._minValue = min(self._minValue, self._maxValue - self._gap)
-        self._adjustHandles()
+        gap = min(self._gap, max_val - min_val)
+        high = max(min_val + gap, min(self._maxValue, max_val))
+        low = min(high - gap, max(self._minValue, min_val))
+        self.setValues(low, high)
 
     def setMinValue(self, value: int):
         value = max(self._minimum, min(value, self._maxValue - self._gap))
@@ -573,14 +571,19 @@ class RangeSlider(QWidget):
     def setValues(self, min_val: int, max_val: int):
         min_val = max(self._minimum, min_val)
         max_val = min(self._maximum, max_val)
-        if max_val - min_val < self._gap:
+        if max_val - min_val < min(self._gap, self._maximum - self._minimum):
             return
+        lowChanged = self._minValue != min_val
+        highChanged = self._maxValue != max_val
         self._minValue = min_val
         self._maxValue = max_val
         self._adjustHandles()
-        self.minValueChanged.emit(self._minValue)
-        self.maxValueChanged.emit(self._maxValue)
-        self.rangeChanged.emit(self._minValue, self._maxValue)
+        if lowChanged:
+            self.minValueChanged.emit(min_val)
+        if highChanged:
+            self.maxValueChanged.emit(max_val)
+        if lowChanged or highChanged:
+            self.rangeChanged.emit(min_val, max_val)
 
     def setThemeColor(self, light, dark):
         self.lightGrooveColor = QColor(light)

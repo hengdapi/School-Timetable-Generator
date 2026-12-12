@@ -1,13 +1,14 @@
-# coding:utf-8
-from typing import Union
+from __future__ import annotations
 
 from PySide6.QtCore import (
     Property,
     QObject,
+    QParallelAnimationGroup,
     QPoint,
     QPropertyAnimation,
     QRect,
     QRectF,
+    QSequentialAnimationGroup,
     QSize,
     Qt,
     QUrl,
@@ -22,6 +23,8 @@ from PySide6.QtWidgets import (
     QPushButton,
     QRadioButton,
     QSizePolicy,
+    QStyle,
+    QStyleOptionButton,
     QToolButton,
     QWidget,
 )
@@ -67,7 +70,7 @@ class PushButton(QPushButton):
         self,
         text: str,
         parent: QWidget = None,
-        icon: Union[QIcon, str, FluentIconBase] = None,
+        icon: QIcon | str | FluentIconBase = None,
     ):
         self.__init__(parent=parent)
         self.setText(text)
@@ -84,7 +87,7 @@ class PushButton(QPushButton):
     def _postInit(self):
         pass
 
-    def setIcon(self, icon: Union[QIcon, str, FluentIconBase]):
+    def setIcon(self, icon: QIcon | str | FluentIconBase):
         if icon is None or (isinstance(icon, QIcon) and icon.isNull()):
             self.setProperty("hasIcon", False)
         else:
@@ -174,6 +177,231 @@ class PrimaryPushButton(PushButton):
         PushButton._drawIcon(self, icon, painter, rect, state)
 
 
+class ProgressPushButton(PrimaryPushButton):
+    """Primary button with a determinate ring and a stop affordance.
+
+    Click-to-start is opt-in; clicks while progressing emit stopRequested
+    without resetting the task or its progress.
+    """
+
+    progressChanged = Signal(bool)
+    valueChanged = Signal(int)
+    stopRequested = Signal()
+
+    def _postInit(self):
+        super()._postInit()
+        self._progressing = False
+        self._autoProgress = False
+        self._value = 0
+        self._displayValue = 0.0
+        self._progressAnimation = QPropertyAnimation(self, b"displayValue", self)
+        self._progressAnimation.setDuration(150)
+        self.clicked.connect(self._onProgressClick)
+
+    def setAutoProgressEnabled(self, enabled: bool):
+        """Whether an idle click enters progress mode (default: False)."""
+        self._autoProgress = bool(enabled)
+
+    def isAutoProgressEnabled(self):
+        return self._autoProgress
+
+    def setProgressing(self, progressing: bool):
+        progressing = bool(progressing)
+        if progressing == self._progressing:
+            return
+        self._progressing = progressing
+        self.update()
+        self.progressChanged.emit(progressing)
+
+    def isProgressing(self):
+        return self._progressing
+
+    def _onProgressClick(self):
+        if self._progressing:
+            self.stopRequested.emit()
+        elif self._autoProgress:
+            self.setProgressing(True)
+
+    def value(self):
+        return self._value
+
+    def setValue(self, value: int):
+        value = max(0, min(100, int(value)))
+        if value == self._value:
+            return
+        self._value = value
+        self._progressAnimation.stop()
+        self._progressAnimation.setStartValue(self._displayValue)
+        self._progressAnimation.setEndValue(float(value))
+        if self.isVisible():
+            self._progressAnimation.start()
+        else:
+            self.displayValue = float(value)
+        self.valueChanged.emit(value)
+
+    @Property(float)
+    def displayValue(self):
+        return self._displayValue
+
+    @displayValue.setter
+    def displayValue(self, value):
+        self._displayValue = value
+        self.update()
+
+    def hideEvent(self, event):
+        self._progressAnimation.stop()
+        self.displayValue = float(self._value)
+        super().hideEvent(event)
+
+    def paintEvent(self, event):
+        if not self._progressing:
+            return super().paintEvent(event)
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        option.text = ""
+        option.icon = QIcon()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        self.style().drawControl(QStyle.CE_PushButton, option, painter, self)
+        foreground = QColor(Qt.black if isDarkTheme() else Qt.white)
+        if not self.isEnabled():
+            painter.setOpacity(0.43)
+        elif self.isDown():
+            painter.setOpacity(0.63)
+        diameter = min(21, max(0, self.height() - 8), max(0, self.width() - 8))
+        ring = QRectF(
+            (self.width() - diameter) / 2 + 1.5,
+            (self.height() - diameter) / 2 + 1.5,
+            diameter - 3,
+            diameter - 3,
+        )
+        track = QColor(foreground)
+        track.setAlphaF(0.35)
+        painter.setPen(QPen(track, 2, Qt.SolidLine, Qt.RoundCap))
+        painter.drawEllipse(ring)
+        painter.setPen(QPen(foreground, 2, Qt.SolidLine, Qt.RoundCap))
+        painter.drawArc(ring, 90 * 16, -round(self._displayValue * 3.6 * 16))
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(foreground)
+        painter.drawRoundedRect(
+            QRectF(self.width() / 2 - 4, self.height() / 2 - 4, 8, 8), 2, 2
+        )
+
+
+class IndeterminateProgressPushButton(PrimaryPushButton):
+    """Primary button with an animated, indeterminate loading arc."""
+
+    def _postInit(self):
+        super()._postInit()
+        self._spinning = False
+        self._startAngle = 0
+        self._spanAngle = 0
+
+        # Match the two-phase sweep used by IndeterminateProgressRing.
+        self.startAngleAni1 = QPropertyAnimation(self, b"startAngle", self)
+        self.startAngleAni2 = QPropertyAnimation(self, b"startAngle", self)
+        self.spanAngleAni1 = QPropertyAnimation(self, b"spanAngle", self)
+        self.spanAngleAni2 = QPropertyAnimation(self, b"spanAngle", self)
+        for animation, start, end in (
+            (self.startAngleAni1, 0, 450),
+            (self.startAngleAni2, 450, 1080),
+            (self.spanAngleAni1, 0, 180),
+            (self.spanAngleAni2, 180, 0),
+        ):
+            animation.setDuration(1000)
+            animation.setStartValue(start)
+            animation.setEndValue(end)
+
+        startGroup = QSequentialAnimationGroup(self)
+        startGroup.addAnimation(self.startAngleAni1)
+        startGroup.addAnimation(self.startAngleAni2)
+        spanGroup = QSequentialAnimationGroup(self)
+        spanGroup.addAnimation(self.spanAngleAni1)
+        spanGroup.addAnimation(self.spanAngleAni2)
+        self.aniGroup = QParallelAnimationGroup(self)
+        self.aniGroup.addAnimation(startGroup)
+        self.aniGroup.addAnimation(spanGroup)
+        self.aniGroup.setLoopCount(-1)
+        self.setMinimumWidth(150)
+        self.start()
+
+    @Property(int)
+    def startAngle(self):
+        return self._startAngle
+
+    @startAngle.setter
+    def startAngle(self, angle):
+        self._startAngle = angle
+        self.update()
+
+    @Property(int)
+    def spanAngle(self):
+        return self._spanAngle
+
+    @spanAngle.setter
+    def spanAngle(self, angle):
+        self._spanAngle = angle
+        self.update()
+
+    def start(self):
+        self._spinning = True
+        if self.isVisible():
+            self.aniGroup.start()
+        self.update()
+
+    def stop(self):
+        self._spinning = False
+        self.aniGroup.stop()
+        self._startAngle = 0
+        self._spanAngle = 0
+        self.update()
+
+    def isSpinning(self) -> bool:
+        return self._spinning
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._spinning:
+            self.aniGroup.start()
+
+    def hideEvent(self, event):
+        self.aniGroup.stop()
+        super().hideEvent(event)
+
+    def paintEvent(self, event):
+        if not self._spinning:
+            super().paintEvent(event)
+            return
+
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        option.text = ""
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        self.style().drawControl(QStyle.CE_PushButton, option, painter, self)
+
+        color = QColor(Qt.black if isDarkTheme() else Qt.white)
+        if not self.isEnabled():
+            color.setAlphaF(0.43)
+        elif self.isDown():
+            color.setAlphaF(0.63)
+        painter.setPen(QPen(color, 2, Qt.SolidLine, Qt.RoundCap))
+
+        textWidth = self.fontMetrics().horizontalAdvance(self.text())
+        groupWidth = 18 + 10 + textWidth
+        x = max(12, (self.width() - groupWidth) / 2)
+        y = (self.height() - 18) / 2
+        painter.drawArc(
+            QRectF(x + 2, y + 2, 14, 14),
+            ((-self._startAngle + 180) % 360) * 16,
+            -self._spanAngle * 16,
+        )
+        painter.setPen(color)
+        painter.drawText(
+            QRectF(x + 28, 0, textWidth + 1, self.height()), Qt.AlignCenter, self.text()
+        )
+
+
 class TransparentPushButton(PushButton):
     """Transparent push button
 
@@ -246,7 +474,7 @@ class HyperlinkButton(PushButton):
         url: str,
         text: str,
         parent: QWidget = None,
-        icon: Union[QIcon, FluentIconBase, str] = None,
+        icon: QIcon | FluentIconBase | str = None,
     ):
         self.__init__(parent)
         self.setText(text)
@@ -264,7 +492,7 @@ class HyperlinkButton(PushButton):
     def getUrl(self):
         return self._url
 
-    def setUrl(self, url: Union[str, QUrl]):
+    def setUrl(self, url: str | QUrl):
         self._url = QUrl(url)
 
     def _onClicked(self):
@@ -580,7 +808,7 @@ class ToolButton(QToolButton):
     def _postInit(self):
         pass
 
-    def setIcon(self, icon: Union[QIcon, str, FluentIconBase]):
+    def setIcon(self, icon: QIcon | str | FluentIconBase):
         self._icon = icon
         self.update()
 
@@ -1031,7 +1259,7 @@ class SplitWidgetBase(QWidget):
         self.dropButton.clicked.connect(self.showFlyout)
         self.hBoxLayout.addWidget(button)
 
-    def setDropIcon(self, icon: Union[str, QIcon, FluentIconBase]):
+    def setDropIcon(self, icon: str | QIcon | FluentIconBase):
         """set the icon of drop down button"""
         self.dropButton.setIcon(icon)
         self.dropButton.removeEventFilter(self.dropButton.arrowAni)
@@ -1094,7 +1322,7 @@ class SplitPushButton(SplitWidgetBase):
         self,
         text: str,
         parent: QWidget = None,
-        icon: Union[QIcon, str, FluentIconBase] = None,
+        icon: QIcon | str | FluentIconBase = None,
     ):
         self.__init__(parent)
         self.setText(text)
@@ -1121,7 +1349,7 @@ class SplitPushButton(SplitWidgetBase):
     def icon(self):
         return self.button.icon()
 
-    def setIcon(self, icon: Union[QIcon, FluentIconBase, str]):
+    def setIcon(self, icon: QIcon | FluentIconBase | str):
         self.button.setIcon(icon)
 
     def setIconSize(self, size: QSize):
@@ -1195,7 +1423,7 @@ class SplitToolButton(SplitWidgetBase):
     def icon(self):
         return self.button.icon()
 
-    def setIcon(self, icon: Union[QIcon, FluentIconBase, str]):
+    def setIcon(self, icon: QIcon | FluentIconBase | str):
         self.button.setIcon(icon)
 
     def setIconSize(self, size: QSize):
@@ -1621,15 +1849,18 @@ class FilledButtonBase(BackgroundAnimationWidget):
         borderHover = QColor(0, 0, 0, 128) if not isDark else QColor(255, 255, 255, 150)
         borderPressed = QColor(0, 0, 0, 0) if not isDark else QColor(255, 255, 255, 30)
 
+        # Light resting fills use Fluent SystemFillSolidNeutral/Success/Caution/
+        # Critical tokens. Keep the existing dark palette and interaction fills.
+        # https://learn.microsoft.com/visualstudio/extensibility/ux-guidelines/theme-color-token-reference
         if scheme == self.INFORMATION:
-            bgNormal = QColor(255, 255, 255, 100) if isDark else QColor(0, 0, 0, 128)
-            borderNormal = QColor(255, 255, 255, 150) if isDark else QColor(0, 0, 0, 50)
+            bgNormal = QColor(255, 255, 255, 100) if isDark else QColor("#8A8A8A")
+            borderNormal = QColor(255, 255, 255, 150) if isDark else QColor("#8A8A8A")
             textColor = QColor(255, 255, 255)
 
         elif scheme == self.SUCCESS:
-            bgNormal = QColor(103, 186, 71, 128) if isDark else QColor(30, 130, 60, 254)
+            bgNormal = QColor(103, 186, 71, 128) if isDark else QColor("#0F7B0F")
             borderNormal = (
-                QColor(133, 197, 109, 254) if isDark else QColor(46, 106, 45, 254)
+                QColor(133, 197, 109, 254) if isDark else QColor("#0F7B0F").darker(115)
             )
             textColor = QColor(255, 255, 255)
 
@@ -1643,16 +1874,16 @@ class FilledButtonBase(BackgroundAnimationWidget):
             textColor = QColor(255, 255, 255)
 
         elif scheme == self.WARNING:
-            bgNormal = QColor(142, 129, 16, 254) if isDark else QColor(157, 93, 0, 254)
+            bgNormal = QColor(142, 129, 16, 254) if isDark else QColor("#9D5D00")
             borderNormal = (
-                QColor(255, 255, 51, 254) if isDark else QColor(132, 86, 0, 254)
+                QColor(255, 255, 51, 254) if isDark else QColor("#9D5D00").darker(115)
             )
             textColor = QColor(255, 255, 255)
 
         elif scheme == self.ERROR:
-            bgNormal = QColor(156, 31, 8, 128) if isDark else QColor(216, 63, 64, 254)
+            bgNormal = QColor(156, 31, 8, 128) if isDark else QColor("#C42B1C")
             borderNormal = (
-                QColor(180, 45, 52, 254) if isDark else QColor(191, 56, 65, 254)
+                QColor(180, 45, 52, 254) if isDark else QColor("#C42B1C").darker(115)
             )
             textColor = QColor(255, 255, 255)
 
@@ -1748,11 +1979,11 @@ class FilledButtonBase(BackgroundAnimationWidget):
         painter.setBrush(bgColor)
         painter.drawRoundedRect(rect, r, r)
 
-        # draw border
+        # draw border (内缩 0.5px 使 1px 笔触完整居中，避免边缘被裁剪)
         if borderColor.alpha() > 0:
             painter.setPen(borderColor)
             painter.setBrush(Qt.NoBrush)
-            painter.drawRoundedRect(rect, r, r)
+            painter.drawRoundedRect(QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5), r, r)
 
     def _drawIcon(self, icon, painter, rect, state=QIcon.Off):
         """draw icon with theme color when checked"""
@@ -1779,7 +2010,7 @@ class FilledButtonBase(BackgroundAnimationWidget):
         )
         isDark = isDarkTheme()
 
-        rect = self.rect().adjusted(1, 1, -1, -1)
+        rect = self.rect()
         r = 5  # Fixed border-radius like PushButton
 
         self._drawBackground(painter, rect, r, isDark)
@@ -1796,8 +2027,13 @@ class FilledButtonBase(BackgroundAnimationWidget):
         ):
             w, h = self.iconSize().width(), self.iconSize().height()
             y = (self.height() - h) / 2
-            mw = self.minimumSizeHint().width()
-            x = 12 + (self.width() - mw) // 2 if mw > 0 else 12
+            if self.text().strip():
+                # 带文字：icon 偏左、文字在右侧
+                mw = self.minimumSizeHint().width()
+                x = 12 + (self.width() - mw) // 2 if mw > 0 else 12
+            else:
+                # 纯 icon（如 FilledToolButton）：水平居中
+                x = (self.width() - w) / 2
             if self.isRightToLeft():
                 x = self.width() - w - x
 
@@ -2104,7 +2340,7 @@ class TextPushButton(TextButtonBase, QPushButton):
         self,
         text: str,
         parent: QWidget = None,
-        icon: Union[QIcon, str, FluentIconBase] = None,
+        icon: QIcon | str | FluentIconBase = None,
     ):
         self.__init__(parent)
         self.setText(text)
@@ -2118,7 +2354,7 @@ class TextPushButton(TextButtonBase, QPushButton):
     def _(self, icon: FluentIconBase, text: str, parent: QWidget = None):
         self.__init__(text, parent, icon)
 
-    def setIcon(self, icon: Union[QIcon, str, FluentIconBase]):
+    def setIcon(self, icon: QIcon | str | FluentIconBase):
         if icon is None or (isinstance(icon, QIcon) and icon.isNull()):
             self.setProperty("hasIcon", False)
         else:
@@ -2259,7 +2495,7 @@ class TextToolButton(TextButtonBase, QToolButton):
         self.__init__(parent)
         self.setIcon(icon)
 
-    def setIcon(self, icon: Union[QIcon, str, FluentIconBase]):
+    def setIcon(self, icon: QIcon | str | FluentIconBase):
         self._icon = icon or QIcon()
         self.update()
 
@@ -2305,6 +2541,18 @@ class TextToolButton(TextButtonBase, QToolButton):
         self._drawIcon(self._icon, painter, QRectF(x, y, w, h))
 
 
+class _LuminaGlowEffect(QGraphicsDropShadowEffect):
+    """Keep the effect's source/cache rectangle stable while its blur animates."""
+
+    def __init__(self, maximumBlur, parent=None):
+        self._glowMargin = float(maximumBlur)
+        super().__init__(parent)
+
+    def boundingRectFor(self, rect):
+        margin = self._glowMargin
+        return rect.adjusted(-margin, -margin, margin, margin)
+
+
 class LuminaPushButton(PushButton):
     """Lumina push button with glowing border effect
 
@@ -2321,21 +2569,27 @@ class LuminaPushButton(PushButton):
     * LuminaPushButton(`icon`: QIcon | FluentIcon, `text`: str, `parent`: QWidget = None)
     """
 
+    # Glow blur radius: normal (rest) and hover (expanded range)
+    _normalBlur = 25
+    _hoverBlur = 45
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
-        # Glow effect - always visible with fixed blur radius
-        self._glowEffect = QGraphicsDropShadowEffect(self)
+        # Glow effect - always visible, blur radius expands on hover
+        self._glowEffect = _LuminaGlowEffect(self._hoverBlur, self)
         self._glowEffect.setOffset(0, 0)
-        self._glowEffect.setBlurRadius(25)
+        self._glowEffect.setBlurRadius(LuminaPushButton._normalBlur)
         self._glowColor = QColor(*themeColor().getRgb()[:3], 80)
         self._glowEffect.setColor(self._glowColor)
         self.setGraphicsEffect(self._glowEffect)
         self._customGlowColor = False
 
-        # Animation for color alpha (not blur radius to avoid layout issues)
+        # Animations for glow alpha and blur radius
         self._glowAlphaAni = QPropertyAnimation(self, b"glowAlpha", self)
         self._glowAlphaAni.setDuration(150)
+        self._glowBlurAni = QPropertyAnimation(self._glowEffect, b"blurRadius", self)
+        self._glowBlurAni.setDuration(150)
 
         # Update glow color when theme changes
         qconfig.themeChanged.connect(self._updateGlowColor)
@@ -2374,16 +2628,24 @@ class LuminaPushButton(PushButton):
         self._glowColor = QColor(*color.getRgb()[:3], alpha)
         self._glowEffect.setColor(self._glowColor)
 
+    def _animateGlow(self, alpha: int, blur: int):
+        """Animate glow alpha and blur radius to target values"""
+        self._glowAlphaAni.stop()
+        self._glowAlphaAni.setStartValue(self._glowColor.alpha())
+        self._glowAlphaAni.setEndValue(alpha)
+        self._glowAlphaAni.start()
+        self._glowBlurAni.stop()
+        self._glowBlurAni.setStartValue(self._glowEffect.blurRadius())
+        self._glowBlurAni.setEndValue(blur)
+        self._glowBlurAni.start()
+
     def enterEvent(self, e):
         super().enterEvent(e)
         # Only increase glow if enabled
         if not self.isEnabled():
             return
-        # Increase glow intensity on hover
-        self._glowAlphaAni.stop()
-        self._glowAlphaAni.setStartValue(self._glowColor.alpha())
-        self._glowAlphaAni.setEndValue(150)  # Stronger glow
-        self._glowAlphaAni.start()
+        # Expand glow range and intensity on hover
+        self._animateGlow(200, LuminaPushButton._hoverBlur)
 
     def leaveEvent(self, e):
         super().leaveEvent(e)
@@ -2391,49 +2653,34 @@ class LuminaPushButton(PushButton):
         if not self.isEnabled():
             return
         # Restore normal glow
-        self._glowAlphaAni.stop()
-        self._glowAlphaAni.setStartValue(self._glowColor.alpha())
-        self._glowAlphaAni.setEndValue(80)  # Normal glow
-        self._glowAlphaAni.start()
+        self._animateGlow(80, LuminaPushButton._normalBlur)
 
     def mousePressEvent(self, e):
         super().mousePressEvent(e)
         # Only animate if enabled
         if not self.isEnabled():
             return
-        # Restore normal glow on press
-        self._glowAlphaAni.stop()
-        self._glowAlphaAni.setStartValue(self._glowColor.alpha())
-        self._glowAlphaAni.setEndValue(80)
-        self._glowAlphaAni.start()
+        # Collapse glow on press
+        self._animateGlow(80, LuminaPushButton._normalBlur)
 
     def mouseReleaseEvent(self, e):
         super().mouseReleaseEvent(e)
         # Only animate if enabled
         if not self.isEnabled():
             return
-        # If still hovering, increase glow again
+        # If still hovering, expand glow again
         if self.isHover:
-            self._glowAlphaAni.stop()
-            self._glowAlphaAni.setStartValue(self._glowColor.alpha())
-            self._glowAlphaAni.setEndValue(150)
-            self._glowAlphaAni.start()
+            self._animateGlow(200, LuminaPushButton._hoverBlur)
 
     def setEnabled(self, enabled: bool):
         """Override to control glow effect when disabled"""
         super().setEnabled(enabled)
         if enabled:
             # Restore normal glow
-            self._glowAlphaAni.stop()
-            self._glowAlphaAni.setStartValue(self._glowColor.alpha())
-            self._glowAlphaAni.setEndValue(80)
-            self._glowAlphaAni.start()
+            self._animateGlow(80, LuminaPushButton._normalBlur)
         else:
             # Dim glow when disabled
-            self._glowAlphaAni.stop()
-            self._glowAlphaAni.setStartValue(self._glowColor.alpha())
-            self._glowAlphaAni.setEndValue(30)  # Very dim glow
-            self._glowAlphaAni.start()
+            self._animateGlow(30, LuminaPushButton._normalBlur)
 
     def setDisabled(self, disabled: bool = True):
         """Set disabled state (convenience method)"""
@@ -2449,8 +2696,8 @@ class LuminaPushButton(PushButton):
         painter.setFont(self.font())
 
         isDark = isDarkTheme()
-        rect = self.rect().adjusted(1, 1, -1, -1)
-        r = 5
+        rect = QRectF(self.rect()).adjusted(.5, .5, -.5, -.5)
+        r = 8
 
         bgColor = QColor(45, 45, 45) if isDark else QColor(249, 249, 249)
 
@@ -2517,8 +2764,8 @@ class LuminaPushButton(PushButton):
             painter.drawText(textRect, Qt.AlignCenter, self.text())
 
 
-class Clip(BackgroundAnimationWidget, QWidget):
-    """Clip component with close button
+class Chip(BackgroundAnimationWidget, QWidget):
+    """Chip component with close button
 
     A PushButton-like component with a close button on the right side.
 
@@ -2529,9 +2776,9 @@ class Clip(BackgroundAnimationWidget, QWidget):
 
     Constructors
     ------------
-    * Clip(`parent`: QWidget = None)
-    * Clip(`text`: str, `parent`: QWidget = None, `icon`: QIcon | str | FluentIconBase = None)
-    * Clip(`icon`: QIcon | FluentIcon, `text`: str, `parent`: QWidget = None)
+    * Chip(`parent`: QWidget = None)
+    * Chip(`text`: str, `parent`: QWidget = None, `icon`: QIcon | str | FluentIconBase = None)
+    * Chip(`icon`: QIcon | FluentIcon, `text`: str, `parent`: QWidget = None)
     """
 
     closed = Signal()
@@ -2563,7 +2810,7 @@ class Clip(BackgroundAnimationWidget, QWidget):
         self,
         text: str,
         parent: QWidget = None,
-        icon: Union[QIcon, str, FluentIconBase] = None,
+        icon: QIcon | str | FluentIconBase = None,
     ):
         self.__init__(parent)
         self._text = text
@@ -2637,7 +2884,7 @@ class Clip(BackgroundAnimationWidget, QWidget):
         """Get clip text"""
         return self._text
 
-    def setIcon(self, icon: Union[QIcon, str, FluentIconBase]):
+    def setIcon(self, icon: QIcon | str | FluentIconBase):
         """Set clip icon"""
         self._icon = icon
         self.update()
@@ -2792,7 +3039,7 @@ class Tag(QWidget):
         self,
         text: str,
         parent: QWidget = None,
-        icon: Union[QIcon, str, FluentIconBase] = None,
+        icon: QIcon | str | FluentIconBase = None,
     ):
         self.__init__(parent)
         self._text = text
@@ -2815,7 +3062,7 @@ class Tag(QWidget):
         """Get tag text"""
         return self._text
 
-    def setIcon(self, icon: Union[QIcon, str, FluentIconBase]):
+    def setIcon(self, icon: QIcon | str | FluentIconBase):
         """Set tag icon"""
         self._icon = icon
         self.update()
@@ -3014,7 +3261,7 @@ class SubClipCloseButton(QPushButton):
 
 
 class SubClip(QWidget):
-    """Clip/tag component with close button"""
+    """Small removable tag used for selections."""
 
     closed = Signal(str)
 

@@ -1,4 +1,3 @@
-# coding:utf-8
 from typing import Union
 
 from PySide6.QtCore import QFileInfo, QSize, Qt, Signal
@@ -22,6 +21,7 @@ class DropMultiFilesWidget(QWidget):
         self.__borderWidth: int = 2
         self.__borderRadius: int = 16
         self._defaultDir: str = defaultDir
+        self._fileFilter: str = self.tr('All files (*.*)')
         self.__lineColor: QColor = None
         self.__enableDashLine: bool = isDashLine
         self.viewLayout: QVBoxLayout = QVBoxLayout(self)
@@ -101,6 +101,28 @@ class DropMultiFilesWidget(QWidget):
 
     def isDashLine(self) -> bool:
         return self.__enableDashLine
+
+    def setFileExtensions(self, extensions: str, name: str = None) -> None:
+        """Set file extensions filter for the browse dialog.
+
+        Parameters
+        ----------
+        extensions: str
+            Semicolon-separated file extensions, e.g. "*.mp4;*.flv;*.mkv"
+        name: str
+            Optional filter name shown in the dialog, e.g. "Videos".
+            Defaults to "Files".
+        """
+        exts = [e.strip() for e in extensions.split(";") if e.strip()]
+        if exts:
+            filterName = name if name else self.tr("Files")
+            self._fileFilter = f"{filterName} ({' '.join(exts)})"
+        else:
+            self._fileFilter = self.tr('All files (*.*)')
+
+    def fileExtensions(self) -> str:
+        """Return the file extension filter in Qt format"""
+        return self._fileFilter
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -235,4 +257,43 @@ class DropMultiFoldersWidget(DropMultiFilesWidget):
                 if QFileInfo(url).isDir():
                     folderPaths.append(url)
             self.draggedChange.emit(folderPaths)
+        event.acceptProposedAction()
+
+
+class DropAnyWidget(DropMultiFilesWidget):
+    """Multiple files and folders selector (drag or click to select any files and folders)"""
+
+    def __init__(self, defaultDir=".\\", fileFilter=None, isDashLine=True, parent=None):
+        """Multiple file types are separated by ';;'"""
+        super().__init__(defaultDir, isDashLine, parent)
+        self.setLabelText(self.tr("Drag & drop files or folders here"))
+        self.button.setText(self.tr("Browse"))
+        self._fileFilter = (
+            self.tr("All files (*.*)") if fileFilter is None else fileFilter
+        )
+
+    def _showDialog(self) -> None:
+        """Open dialog to select multiple files"""
+        files, _ = QFileDialog.getOpenFileNames(
+            self, self.tr("Browse"), self._defaultDir, self._fileFilter
+        )
+        if files:
+            self.selectionChange.emit(files)
+
+    def setFileFilter(self, filter: str) -> None:
+        """Multiple file types are separated by ';;'"""
+        self._fileFilter = filter
+
+    def fileFilter(self) -> str:
+        return self._fileFilter
+
+    def dropEvent(self, event):
+        urls = [url.toLocalFile() for url in event.mimeData().urls()]
+        paths = []
+        if urls:
+            for url in urls:
+                info = QFileInfo(url)
+                if info.isFile() or info.isDir():
+                    paths.append(url)
+            self.draggedChange.emit(paths)
         event.acceptProposedAction()

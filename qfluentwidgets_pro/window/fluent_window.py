@@ -1,6 +1,6 @@
-# coding:utf-8
+from __future__ import annotations
+
 import sys
-from typing import Union
 
 from PySide6.QtCore import QRect, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter
@@ -143,7 +143,7 @@ class FluentWindowBase(FluentWidget):
     def addSubInterface(
         self,
         interface: QWidget,
-        icon: Union[FluentIconBase, QIcon, str],
+        icon: FluentIconBase | QIcon | str,
         text: str,
         position=NavigationItemPosition.TOP,
     ):
@@ -199,11 +199,11 @@ class FluentWindowBase(FluentWidget):
 class FluentTitleBarButton(TitleBarButton):
     """Fluent title bar button"""
 
-    def __init__(self, icon: Union[str, QIcon, FluentIconBase], parent=None):
+    def __init__(self, icon: str | QIcon | FluentIconBase, parent=None):
         super().__init__(parent)
         self.setIcon(icon)
 
-    def setIcon(self, icon: Union[str, QIcon, FluentIconBase]):
+    def setIcon(self, icon: str | QIcon | FluentIconBase):
         self._icon = icon
         self.update()
 
@@ -282,7 +282,7 @@ class FluentWindow(FluentWindowBase):
         super().__init__(parent)
         self.setTitleBar(FluentTitleBar(self))
 
-        self.navigationInterface = NavigationInterface(self, showReturnButton=True)
+        self.navigationInterface = self._createNavigationInterface()
         self.widgetLayout = QHBoxLayout()
 
         # initialize layout
@@ -296,10 +296,13 @@ class FluentWindow(FluentWindowBase):
         self.navigationInterface.displayModeChanged.connect(self.titleBar.raise_)
         self.titleBar.raise_()
 
+    def _createNavigationInterface(self):
+        return NavigationInterface(self, showReturnButton=True)
+
     def addSubInterface(
         self,
         interface: QWidget,
-        icon: Union[FluentIconBase, QIcon, str],
+        icon: FluentIconBase | QIcon | str,
         text: str,
         position=NavigationItemPosition.TOP,
         parent=None,
@@ -426,7 +429,7 @@ class MSFluentWindow(FluentWindowBase):
     def addSubInterface(
         self,
         interface: QWidget,
-        icon: Union[FluentIconBase, QIcon, str],
+        icon: FluentIconBase | QIcon | str,
         text: str,
         selectedIcon=None,
         position=NavigationItemPosition.TOP,
@@ -571,7 +574,7 @@ class TopFluentWindow(FluentWindowBase):
     def addSubInterface(
         self,
         interface: QWidget,
-        icon: Union[FluentIconBase, QIcon, str],
+        icon: FluentIconBase | QIcon | str,
         text: str,
         position=None,
         parent=None,

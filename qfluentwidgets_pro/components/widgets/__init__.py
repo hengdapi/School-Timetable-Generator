@@ -1,11 +1,13 @@
 from .button import (
-    Clip,
+    Chip,
     DropDownPushButton,
     DropDownToolButton,
     FilledPushButton,
     FilledToolButton,
     HyperlinkButton,
     HyperlinkToolButton,
+    IndeterminateProgressPushButton,
+    ProgressPushButton,
     LuminaPushButton,
     OutlinedPushButton,
     OutlinedToolButton,
@@ -48,17 +50,24 @@ from .card_widget import (
     HeaderCardWidget,
     SimpleCardWidget,
 )
-from .chart_widget import ChartWidget
 from .check_box import CheckBox, SubtitleCheckBox
 from .combo_box import (
     ComboBox,
     EditableComboBox,
     FontComboBox,
     MultiSelectComboBox,
+    MultiSelectionComboBox,
 )
 from .command_bar import CommandBar, CommandBarView, CommandButton
+
+# 以下为恢复导入的轻量级组件（纯 QtWidgets，无重型依赖）。
+# chart_widget（QtWebEngine/QtQuick）和 code_edit（Pygments）刻意不统一导出，
+# 请从具体模块按需导入，避免 Nuitka 将未使用的重型依赖纳入导入图。
+# acrylic_label 不直接导出，但导航仍间接引用它；轻量打包还须排除
+# qfluentwidgets_pro.common.image_utils，让 Acrylic 使用已有的无模糊回退。
 from .cycle_list_widget import CycleListWidget
 from .drop_widget import (
+    DropAnyWidget,
     DropMultiFilesWidget,
     DropMultiFoldersWidget,
     DropSingleFileWidget,
@@ -78,6 +87,7 @@ from .flyout import (
     FlyoutView,
     FlyoutViewBase,
 )
+from .frameless_window import FramelessWindow
 from .icon_widget import IconWidget
 from .info_badge import (
     DotInfoBadge,
@@ -88,6 +98,7 @@ from .info_badge import (
     InfoLevel,
 )
 from .info_bar import InfoBar, InfoBarIcon, InfoBarManager, InfoBarPosition
+from .progress_info_bar import ProgressInfoBar
 from .label import (
     AvatarWidget,
     BodyLabel,
@@ -140,7 +151,7 @@ from .menu import (
     SystemTrayMenu,
 )
 from .model_combo_box import EditableModelComboBox, ModelComboBox
-from .pager import Pager
+from .pager import PageButton, Pager
 from .pips_pager import (
     HorizontalPipsPager,
     PipsPager,
@@ -197,23 +208,51 @@ from .stacked_widget import (
 )
 from .state_tool_tip import StateToolTip
 from .switch_button import IndicatorPosition, SwitchButton
-from .tab_view import TabBar, TabCloseButtonDisplayMode, TabItem, TabWidget
+from .tab_view import (
+    TabBar,
+    TabCloseButtonDisplayMode,
+    TabItem,
+    TabToolButton,
+    TabWidget,
+)
 from .table_view import (
     LineTableView,
     LineTableWidget,
     RoundTableView,
     RoundTableWidget,
-    TableItemDelegate,
     TableView,
     TableWidget,
 )
 from .teaching_tip import (
+    ImagePosition,
     PopupTeachingTip,
     TeachingTip,
     TeachingTipTailPosition,
-    TeachingTipView,
 )
-from .toast import Toast, ToastColor, ToastPosition
+from .toast import Toast, ToastColor, ToastManager, ToastPosition
+from .progress_toast import ProgressToast
+from .round_progress_toast import RoundProgressToast
+from .rating_widget import RatingWidget, InteractiveRatingWidget
+from .tree_combo_box import GridMultiSelectPopup, MultiSelectionTreeComboBox, TreeComboBox, TreeComboItem
 from .tool_tip import ToolTip, ToolTipFilter, ToolTipPosition
 from .tree_view import TreeItemDelegate, TreeView, TreeWidget
-from .tree_combo_box import GridMultiSelectPopup, MultiSelectionTreeComboBox, TreeComboBox, TreeComboItem
+from .time_line import TimeLineWidget, TimeLineGroup, TimeLineItem
+from .flyout_dialog import FlyoutDialog
+from .image_magnifier import ImageMagnifierWidget
+from .image_comparison import ImageComparisonSlider
+from .image_cropper import ImageCropper, CropShape
+from .avatar_picker import AvatarPicker
+from .audio_waveform import AudioWaveformWidget
+from .circle_color_picker import CircleColorPicker
+from .screen_color_picker import ScreenColorPicker
+from .drop_down_color_palette import DropDownColorPalette
+from .drop_down_color_picker import DropDownColorPicker
+from .shortcut_picker import ShortcutPicker
+from .menu_bar import MenuBar
+from .round_tab_bar import RoundTabBar
+from .round_tab_widget import RoundTabWidget
+from .skeleton import SkeletonWidget, ArticleSkeleton, CirclePersonalInfoSkeleton, RectanglePersonalInfoSkeleton
+from .watermark import Watermark
+from .drawer import Drawer, DrawerPosition
+from .dashboard_card import DashboardCardWidget
+from .tool_box import ToolBox

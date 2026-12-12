@@ -1,6 +1,8 @@
-# coding:utf-8
+from __future__ import annotations
+
 import sys
-from typing import Iterable, List, Set, Union
+from collections.abc import Iterable
+from typing import Union
 
 from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
@@ -28,7 +30,6 @@ from ...common.color import fallbackThemeColor, validColor
 from ...common.font import setFont
 from ...common.icon import FluentIcon as FIF
 from ...common.icon import FluentIconBase, isDarkTheme
-from ...common.screen import getCurrentScreenGeometry
 from ...common.style_sheet import FluentStyleSheet, ThemeColor, themeColor
 from .button import SubClip
 from .line_edit import LineEdit, LineEditButton
@@ -917,12 +918,48 @@ class CheckBoxMenuItemDelegate(QStyledItemDelegate):
         return False
 
 
-class MultiSelectComboBox(QPushButton):
-    """Multi-select combo box with check boxes.
+class MultiSelectionComboBoxMenu(RoundMenu):
+    """Multi-select combo box menu with check boxes"""
 
-    下拉弹层复用树形下拉框的窗口外壳：顶部搜索框 + 勾选列表，
-    支持输入法检索；可用 :meth:`setSearchEnabled` 关闭搜索框。
-    """
+    def __init__(self, parent=None):
+        super().__init__(title="", parent=parent)
+        self.view.setViewportMargins(0, 5, 0, 5)
+        self.view.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.view.setItemDelegate(CheckBoxMenuItemDelegate())
+        self.view.setObjectName("multiSelectComboListWidget")
+        self.setItemHeight(36)
+
+    def _onItemClicked(self, item):
+        """Override to prevent menu from closing on item click"""
+        action = item.data(Qt.UserRole)
+        if not (action and action.isEnabled()):
+            return
+
+        checked = not action.isChecked()
+
+        # 勾选框的视觉状态由 CheckBoxMenuItemDelegate 通过模型(CheckStateRole)翻转，
+        # 选中集合由 MultiSelectComboBox._onItemClicked 维护，二者都不依赖 QAction。
+        # 这里仅静默同步 QAction 的勾选状态并屏蔽 changed 信号：
+        # 直接调用 action.trigger() 会触发 action.changed -> RoundMenu._onActionChanged，
+        # 后者会在弹窗已显示时重新计算尺寸/重排，导致：
+        #   1) 弹窗底部被动画残留的窗口遮罩裁掉，最后几项显示不全、无法点选；
+        #   2) 点击后滚动条被强制回到顶部、出现渲染不完整的问题。
+        action.blockSignals(True)
+        action.setChecked(checked)
+        action.blockSignals(False)
+
+        # 维持与 action.trigger() 一致的公开信号行为，但不触发 changed
+        action.toggled.emit(checked)
+        action.triggered.emit()
+
+    def exec(self, pos, ani=True, aniType=MenuAnimationType.DROP_DOWN):
+        self.view.adjustSize(pos, aniType)
+        self.adjustSize()
+        return super().exec(pos, ani, aniType)
+
+
+class MultiSelectionComboBox(QPushButton):
+    """Multi-select combo box with check boxes"""
 
     selectionChanged = Signal(set)
     selectedTextChanged = Signal(list)
@@ -936,24 +973,15 @@ class MultiSelectComboBox(QPushButton):
     def _setUpUi(self):
         self.isHover = False
         self.isPressed = False
-        self.items: List[ComboItem] = []
-        self._selectedIndices: Set[int] = set()
+        self.items: list[ComboItem] = []
+        self._selectedIndices: set[int] = set()
         self._placeholderText = ""
         self._maxVisibleItems = -1
-        self._flatPopup = None
+        self.dropMenu = None
         self._chipsMode = False
-        self._searchEnabled = True
 
         FluentStyleSheet.COMBO_BOX.apply(self)
         self.installEventFilter(self)
-
-    def setSearchEnabled(self, enable: bool):
-        """Set whether the drop menu shows a search box"""
-        self._searchEnabled = enable
-
-    def isSearchEnabled(self) -> bool:
-        """Return whether the drop menu shows a search box"""
-        return self._searchEnabled
 
     def setChipsMode(self, enabled: bool = True):
         """Set whether to use chips display mode"""
@@ -974,25 +1002,6 @@ class MultiSelectComboBox(QPushButton):
                 self.isHover = True
             elif e.type() == QEvent.Leave:
                 self.isHover = False
-
-        # 弹层是 Qt.Tool 窗口，不会像 Qt.Popup 那样自动收起，
-        # 这里模拟“点击弹层外部 / 窗口失活时关闭”，与树形下拉框一致。
-        popup = getattr(self, "_flatPopup", None)
-        if popup is not None and popup.isVisible():
-            t = e.type()
-            if t in (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick, QEvent.Wheel):
-                gp = (
-                    e.globalPosition().toPoint()
-                    if hasattr(e, "globalPosition")
-                    else e.globalPos()
-                )
-                if popup.frameGeometry().contains(gp):
-                    return super().eventFilter(obj, e)
-                popup.hide()
-                return True
-            if t == QEvent.ApplicationDeactivate:
-                popup.hide()
-
         return super().eventFilter(obj, e)
 
     def addItem(
@@ -1033,17 +1042,17 @@ class MultiSelectComboBox(QPushButton):
         """Return number of items"""
         return len(self.items)
 
-    def selectedIndices(self) -> Set[int]:
+    def selectedIndices(self) -> set[int]:
         """Return set of selected indices"""
         return self._selectedIndices.copy()
 
-    def selectedItems(self) -> List[ComboItem]:
+    def selectedItems(self) -> list[ComboItem]:
         """Return list of selected items"""
         return [
             self.items[i] for i in self._selectedIndices if 0 <= i < len(self.items)
         ]
 
-    def selectedTexts(self) -> List[str]:
+    def selectedTexts(self) -> list[str]:
         """Return list of selected texts"""
         return [
             self.items[i].text
@@ -1051,7 +1060,7 @@ class MultiSelectComboBox(QPushButton):
             if 0 <= i < len(self.items)
         ]
 
-    def setSelectedIndices(self, indices: Set[int]):
+    def setSelectedIndices(self, indices: set[int]):
         """Set selected indices"""
         self._selectedIndices = {i for i in indices if 0 <= i < len(self.items)}
         self._updateDisplay()
@@ -1172,86 +1181,107 @@ class MultiSelectComboBox(QPushButton):
     def maxVisibleItems(self) -> int:
         return self._maxVisibleItems
 
-    # ------------------------------------------------------------------ 弹窗
-    def _togglePopup(self):
-        if self.isPopupVisible():
-            self.hidePopup()
-        else:
-            self._showComboPopup()
+    def _createComboMenu(self):
+        return MultiSelectionComboBoxMenu(self)
 
-    def isPopupVisible(self) -> bool:
-        return self._flatPopup is not None and self._flatPopup.isVisible()
-
-    def showPopup(self):
-        self._showComboPopup()
-
-    def hidePopup(self):
-        if self._flatPopup is not None:
-            self._flatPopup.hide()
-
-    def _showComboPopup(self):
-        if self._flatPopup is not None or not self.items:
+    def _showComboMenu(self):
+        if not self.items:
             return
 
-        # 弹层定义在 tree_combo_box 中（复用其搜索框 / 圆角卡片 / 展开动画外壳）。
-        # 该模块顶部又导入了本模块的 MultiSelectComboBox，因此在方法内延迟导入，
-        # 避免循环依赖。
-        from .tree_combo_box import _FlatMultiSelectPopup, _POPUP_MARGINS
+        menu = self._createComboMenu()
 
-        popup = _FlatMultiSelectPopup(self, self.items, self._selectedIndices)
-        popup.itemToggled.connect(self._onPopupItemToggled)
-        popup.popupClosed.connect(self._onPopupClosed)
-        self._flatPopup = popup
+        # create actions with checkable state
+        for i, item in enumerate(self.items):
+            action = QAction(item.icon, item.text)
+            action.setEnabled(item.isEnabled)
+            action.setCheckable(True)
+            action.setChecked(i in self._selectedIndices)
+            menu.addAction(action)
 
-        # 计算弹出方向与位置（尽量向下，空间不足向上），与树形下拉框一致：
-        # 窗口比圆角卡片四周大出 (12, 8, 12, 20) 的透明边距用于绘制软阴影。
-        screen = getCurrentScreenGeometry(avaliable=True)
-        topLeft = self.mapToGlobal(self.rect().topLeft())
-        margin = 6
+            listItem = menu.view.item(i)
+            if listItem:
+                checkState = Qt.Checked if i in self._selectedIndices else Qt.Unchecked
+                listItem.setData(Qt.CheckStateRole, checkState)
 
-        cardW = min(popup.popupWidth(), screen.width())
-        cardH = popup.popupHeight()
+        # connect to handle selection changes
+        menu.view.itemClicked.connect(self._onItemClicked)
 
-        downSpace = screen.bottom() - topLeft.y() - self.height() - margin
-        upSpace = topLeft.y() - screen.top() - margin
-        popupUp = downSpace < cardH and upSpace > downSpace
-        cardH = min(cardH, max(downSpace, upSpace, 1))
+        if menu.view.width() < self.width():
+            menu.view.setMinimumWidth(self.width())
+            menu.adjustSize()
 
-        if popupUp:
-            cardY = topLeft.y() - cardH - margin
-        else:
-            cardY = topLeft.y() + self.height() + margin
-        cardX = min(max(topLeft.x(), screen.left()), screen.right() - cardW)
+        menu.setMaxVisibleItems(self.maxVisibleItems())
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        menu.closedSignal.connect(self._onDropMenuClosed)
+        self.dropMenu = menu
 
-        # 供弹层在搜索过滤后按可见行数调整高度（上拉时保持底边不动）
-        popup._popupUp = popupUp
-        popup._maxCardHeight = cardH
-
-        ml, mt, mr, mb = _POPUP_MARGINS
-        popup.setGeometry(
-            QRect(cardX - ml, cardY - mt, cardW + ml + mr, cardH + mt + mb)
+        # determine animation type
+        x = (
+            -menu.width() // 2
+            + menu.layout().contentsMargins().left()
+            + self.width() // 2
         )
+        pd = self.mapToGlobal(QPoint(x, self.height()))
+        hd = menu.view.heightForAnimation(pd, MenuAnimationType.DROP_DOWN)
 
-        QApplication.instance().installEventFilter(self)
-        popup.showWithAnimation(popupUp)
+        pu = self.mapToGlobal(QPoint(x, 0))
+        hu = menu.view.heightForAnimation(pu, MenuAnimationType.PULL_UP)
 
-        # 激活弹窗窗口，搜索框才能启用输入法（IME）输入中文
-        popup.activateWindow()
-        if popup._searchLineEdit.isVisible():
-            popup._searchLineEdit.setFocus()
+        if hd >= hu:
+            menu.view.adjustSize(pd, MenuAnimationType.DROP_DOWN)
+            menu.exec(pd, aniType=MenuAnimationType.DROP_DOWN)
+        else:
+            menu.view.adjustSize(pu, MenuAnimationType.PULL_UP)
+            menu.exec(pu, aniType=MenuAnimationType.PULL_UP)
 
-    def _onPopupItemToggled(self, _index: int):
+    def _toggleComboMenu(self):
+        if self.dropMenu:
+            self._closeComboMenu()
+        else:
+            self._showComboMenu()
+
+    def _closeComboMenu(self):
+        if not self.dropMenu:
+            return
+        try:
+            self.dropMenu.close()
+        except Exception:
+            pass
+        self.dropMenu = None
+
+    def _onDropMenuClosed(self):
+        if sys.platform != "win32":
+            self.dropMenu = None
+        else:
+            pos = self.mapFromGlobal(QCursor.pos())
+            if not self.rect().contains(pos):
+                self.dropMenu = None
+
+    def _onItemClicked(self, item):
+        """Handle item click - toggle selection without closing menu"""
+        index = self._findItemByText(item.text())
+        if index < 0 or not self.items[index].isEnabled:
+            return
+
+        if index in self._selectedIndices:
+            self._selectedIndices.discard(index)
+        else:
+            self._selectedIndices.add(index)
+
         self._updateDisplay()
         self.selectionChanged.emit(self._selectedIndices)
         self.selectedTextChanged.emit(self.selectedTexts())
 
-    def _onPopupClosed(self):
-        QApplication.instance().removeEventFilter(self)
-        self._flatPopup = None
+    def _findItemByText(self, text: str) -> int:
+        """Find item index by text"""
+        for i, item in enumerate(self.items):
+            if item.text == text:
+                return i
+        return -1
 
     def mouseReleaseEvent(self, e):
         super().mouseReleaseEvent(e)
-        self._togglePopup()
+        self._toggleComboMenu()
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
@@ -1274,3 +1304,7 @@ class MultiSelectComboBox(QPushButton):
             FIF.ARROW_DOWN.render(painter, rect)
         else:
             FIF.ARROW_DOWN.render(painter, rect, fill="#646464")
+
+
+# 兼容旧名：项目代码与 tree_combo_box 仍使用 MultiSelectComboBox
+MultiSelectComboBox = MultiSelectionComboBox

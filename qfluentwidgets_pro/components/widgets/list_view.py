@@ -1,6 +1,3 @@
-# coding:utf-8
-from typing import List
-
 from PySide6.QtCore import Property, QModelIndex, QRectF, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter
 from PySide6.QtWidgets import (
@@ -67,7 +64,7 @@ class ListBase:
         self.delegate.setPressedRow(row)
         self.viewport().update()
 
-    def _setSelectedRows(self, indexes: List[QModelIndex]):
+    def _setSelectedRows(self, indexes: list[QModelIndex]):
         if self.selectionMode() == QListView.SelectionMode.NoSelection:
             return
 
@@ -209,7 +206,6 @@ class RoundListItemDelegate(ListItemDelegate):
         self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex
     ):
         """Do not draw indicator"""
-        pass
 
     def _drawIcon(
         self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex
@@ -299,7 +295,7 @@ class RoundListWidget(RoundListBase, QListWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
 
-    def addItem(self,item,icon=None):
+    def addItem(self, item, icon=None):
         """Add an item with optional icon
 
         与 ``QListWidget.addItem`` 保持兼容：``item`` 既可以是文本，
@@ -312,20 +308,20 @@ class RoundListWidget(RoundListBase, QListWidget):
         icon : FluentIconBase | QIcon | None
             Optional icon (FluentIcon for theme support, or QIcon)
         """
-        if isinstance(item,QListWidgetItem):
+        if isinstance(item, QListWidgetItem):
             # 外部已构造好：直接加入，不重建，避免丢掉 UserRole 等自定义数据
             if icon is not None:
-                item.setData(Qt.DecorationRole,icon)
+                item.setData(Qt.DecorationRole, icon)
             super().addItem(item)
             return
 
-        newItem=QListWidgetItem(self)
+        newItem = QListWidgetItem(self)
         newItem.setText(str(item) if item is not None else "")
         if icon is not None:
-            newItem.setData(Qt.DecorationRole,icon)
+            newItem.setData(Qt.DecorationRole, icon)
         super().addItem(newItem)
 
-    def addItems(self,items: list):
+    def addItems(self, items: list):
         """Add multiple items
 
         Parameters
@@ -337,10 +333,10 @@ class RoundListWidget(RoundListBase, QListWidget):
             - QListWidgetItem: a ready-made item
         """
         for item in items:
-            if isinstance(item,QListWidgetItem):
+            if isinstance(item, QListWidgetItem):
                 self.addItem(item)
-            elif isinstance(item,tuple):
-                self.addItem(item[0],item[1] if len(item)>1 else None)
+            elif isinstance(item, tuple):
+                self.addItem(item[0], item[1] if len(item) > 1 else None)
             else:
                 self.addItem(item)
 

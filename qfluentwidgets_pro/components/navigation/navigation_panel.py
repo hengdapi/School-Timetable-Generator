@@ -1,7 +1,7 @@
-# coding:utf-8
-from enum import Enum
-from typing import Union
+from __future__ import annotations
 
+from enum import Enum
+from typing import Dict
 from PySide6.QtCore import (
     QEasingCurve,
     QEvent,
@@ -220,7 +220,7 @@ class NavigationPanel(QFrame):
     def addItem(
         self,
         routeKey: str,
-        icon: Union[str, QIcon, FluentIconBase],
+        icon: str | QIcon | FluentIconBase,
         text: str,
         onClick=None,
         selectable=True,
@@ -307,7 +307,7 @@ class NavigationPanel(QFrame):
         self,
         index: int,
         routeKey: str,
-        icon: Union[str, QIcon, FluentIconBase],
+        icon: str | QIcon | FluentIconBase,
         text: str,
         onClick=None,
         selectable=True,
@@ -349,11 +349,14 @@ class NavigationPanel(QFrame):
         if routeKey in self.items:
             return
 
-        w = NavigationTreeWidget(icon, text, selectable, self)
+        w = self._createNavigationItem(icon, text, selectable)
         self.insertWidget(
             index, routeKey, w, onClick, position, tooltip, parentRouteKey
         )
         return w
+
+    def _createNavigationItem(self, icon, text, selectable):
+        return NavigationTreeWidget(icon, text, selectable, self)
 
     def insertWidget(
         self,

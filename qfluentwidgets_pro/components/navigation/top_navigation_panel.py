@@ -1,24 +1,25 @@
-# coding:utf-8
+from __future__ import annotations
+
 from enum import Enum
-from typing import Union
 
 from PySide6.QtCore import (
+    QEvent,
+    QMargins,
     QPoint,
     QRectF,
     Qt,
     Signal,
 )
-from PySide6.QtGui import QAction, QColor, QIcon, QPainter
+from PySide6.QtGui import QColor, QFontMetrics, QPainter
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QWidget
 
 from ...common.animation import ScaleSlideAnimation
 from ...common.color import autoFallbackThemeColor
 from ...common.icon import FluentIcon as FIF
-from ...common.icon import FluentIconBase
 from ...common.router import qrouter
 from ...common.style_sheet import FluentStyleSheet
-from ..widgets.menu import MenuAnimationType, RoundMenu
-from ..widgets.scroll_area import ScrollArea
+from ...components.widgets.scroll_area import SingleDirectionScrollArea
+from ..widgets.info_badge import InfoBadgeManager, InfoBadgePosition
 from ..widgets.tool_tip import ToolTipFilter
 from .navigation_widget import (
     NavigationPushButton,
@@ -53,18 +54,18 @@ class TopNavigationPanel(QFrame):
         self._isReturnButtonVisible = False
         self._displayMode = TopNavigationDisplayMode.COMPACT
 
-        self._overflowWidgets = []
-
         # indicator animation (like Pivot)
         self.slideAni = ScaleSlideAnimation(self, Qt.Horizontal)
         self.lightIndicatorColor = QColor()
         self.darkIndicatorColor = QColor()
 
-        self.scrollArea = ScrollArea(self)
-        self.scrollWidget = QWidget()
-
         self.returnButton = NavigationToolButton(FIF.RETURN, self)
-        self.moreButton = NavigationToolButton(FIF.MORE, self)
+
+        # 中间区域使用可横向滚动的 ScrollArea 包裹 LEFT 按钮，
+        # 类似 FluentWindow 的左侧导航滚动机制：左右固定，中间可滚动。
+        # 不再使用 moreButton + overflow 折叠机制，避免 resize 抽搐。
+        self.scrollArea = SingleDirectionScrollArea(self, Qt.Horizontal)
+        self.scrollWidget = QWidget()
 
         self.hBoxLayout = QHBoxLayout(self)
         self.leftLayout = QHBoxLayout()
@@ -89,14 +90,18 @@ class TopNavigationPanel(QFrame):
         self.returnButton.hide()
         self.returnButton.setDisabled(True)
 
-        self.moreButton.hide()
-        self.moreButton.clicked.connect(self._showOverflowMenu)
-
-        self.scrollArea.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        # 配置横向滚动区域：隐藏滚动条，启用可缩放 widget
         self.scrollArea.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.scrollArea.verticalScrollBar().setEnabled = False
+        self.scrollArea.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.scrollArea.setWidget(self.scrollWidget)
         self.scrollArea.setWidgetResizable(True)
+        self.scrollArea.enableTransparentBackground()
+
+        # 滚动时更新指示器和徽章位置 (按钮在 scrollWidget 中，滚动时其 mapTo 坐标会变
+        # 但按钮自身不会触发 Move 事件，所以需要主动监听滚动条值变化)
+        self.scrollArea.horizontalScrollBar().valueChanged.connect(
+            self._onScrollChanged
+        )
 
         self.history.emptyChanged.connect(self.returnButton.setDisabled)
         self.returnButton.clicked.connect(self.history.pop)
@@ -106,9 +111,6 @@ class TopNavigationPanel(QFrame):
         # add tool tip
         self.returnButton.installEventFilter(ToolTipFilter(self.returnButton, 1000))
         self.returnButton.setToolTip(self.tr("Back"))
-
-        self.moreButton.installEventFilter(ToolTipFilter(self.moreButton, 1000))
-        self.moreButton.setToolTip(self.tr("More"))
 
         self.scrollWidget.setObjectName("scrollWidget")
         FluentStyleSheet.NAVIGATION_INTERFACE.apply(self)
@@ -129,8 +131,14 @@ class TopNavigationPanel(QFrame):
         self.rightLayout.setSpacing(4)
         self.scrollLayout.setSpacing(4)
 
+        # 布局结构: [返回按钮 | LEFT按钮(可横向滚动) | CENTER按钮 | RIGHT按钮]
+        # - leftLayout: 返回按钮 (固定，不参与滚动)
+        # - scrollArea: LEFT 位置按钮 (超出宽度时横向滚动)
+        # - centerLayout: CENTER 位置按钮 (固定居中)
+        # - rightLayout: RIGHT 位置按钮 (固定靠右)
         self.hBoxLayout.addLayout(self.leftLayout)
         self.hBoxLayout.addWidget(self.scrollArea, 1)
+        self.hBoxLayout.addLayout(self.centerLayout)
         self.hBoxLayout.addLayout(self.rightLayout)
 
         self.leftLayout.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
@@ -139,7 +147,6 @@ class TopNavigationPanel(QFrame):
         self.scrollLayout.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
 
         self.leftLayout.addWidget(self.returnButton)
-        self.rightLayout.addWidget(self.moreButton)
 
     def displayMode(self):
         return self._displayMode
@@ -153,8 +160,6 @@ class TopNavigationPanel(QFrame):
 
         for item in self.items.values():
             item.setCompacted(mode == TopNavigationDisplayMode.COMPACT)
-
-        self._updateOverflow()
 
     def isCompact(self):
         return self._displayMode == TopNavigationDisplayMode.COMPACT
@@ -180,7 +185,7 @@ class TopNavigationPanel(QFrame):
     def addItem(
         self,
         routeKey: str,
-        icon: Union[str, QIcon, FluentIconBase],
+        icon,
         text: str,
         onClick=None,
         selectable=True,
@@ -203,7 +208,7 @@ class TopNavigationPanel(QFrame):
         self,
         index: int,
         routeKey: str,
-        icon: Union[str, QIcon, FluentIconBase],
+        icon,
         text: str,
         onClick=None,
         selectable=True,
@@ -272,7 +277,6 @@ class TopNavigationPanel(QFrame):
 
         self._registerWidget(routeKey, widget, onClick, tooltip)
         self._insertWidgetToLayout(index, widget, position)
-        self._updateOverflow()
 
     def _registerWidget(
         self, routeKey: str, widget: NavigationWidget, onClick, tooltip: str = None
@@ -304,9 +308,8 @@ class TopNavigationPanel(QFrame):
             self.centerLayout.insertWidget(index, widget, 0, Qt.AlignCenter)
         elif position == TopNavigationItemPosition.RIGHT:
             widget.setParent(self)
-            # Keep `moreButton` as the last widget in right layout
             if index < 0:
-                index = max(self.rightLayout.count() - 1, 0)
+                index = self.rightLayout.count()
             self.rightLayout.insertWidget(
                 index, widget, 0, Qt.AlignRight | Qt.AlignVCenter
             )
@@ -327,11 +330,6 @@ class TopNavigationPanel(QFrame):
         widget.deleteLater()
         self.history.remove(routeKey)
 
-        if widget in self._overflowWidgets:
-            self._overflowWidgets.remove(widget)
-
-        self._updateOverflow()
-
     def currentItem(self):
         return self.widget(self._currentRouteKey) if self._currentRouteKey else None
 
@@ -351,7 +349,15 @@ class TopNavigationPanel(QFrame):
             self.lightIndicatorColor = newItem.lightIndicatorColor
             self.darkIndicatorColor = newItem.darkIndicatorColor
 
+            # 如果目标按钮在滚动区域内，自动滚动到可见位置
+            # (返回按钮跳转、程序化切换路由时，目标按钮可能被滚出视口)
+            # ensureWidgetVisible 会同步触发 valueChanged → _onScrollChanged → 更新徽章位置
+            if newItem.parent() is self.scrollWidget:
+                self.scrollArea.ensureWidgetVisible(newItem, 50, 0)
+
         # start animation like Pivot
+        # 注意：必须在 ensureWidgetVisible 之后调用，这样 currentIndicatorGeometry
+        # 使用的 mapTo 坐标才是基于滚动后的正确位置
         if self._isIndicatorAnimationEnabled:
             self.slideAni.startAnimation(self.currentIndicatorGeometry())
 
@@ -361,15 +367,11 @@ class TopNavigationPanel(QFrame):
     def currentIndicatorGeometry(self):
         """get current indicator geometry like Pivot"""
         item = self.currentItem()
-        if not item:
+        if not item or not item.isVisible():
             return QRectF(0, self.height() - 6, 16, 3)
 
-        anchor = item if item.isVisible() else self.moreButton
-        if not anchor.isVisible():
-            return QRectF(0, self.height() - 6, 16, 3)
-
-        topLeft = anchor.mapTo(self, QPoint(0, 0))
-        rect = QRectF(topLeft.x(), topLeft.y(), anchor.width(), anchor.height())
+        topLeft = item.mapTo(self, QPoint(0, 0))
+        rect = QRectF(topLeft.x(), topLeft.y(), item.width(), item.height())
         return QRectF(
             rect.x() - 8 + rect.width() // 2,
             self.height() - 9,
@@ -414,80 +416,20 @@ class TopNavigationPanel(QFrame):
     def resizeEvent(self, e):
         super().resizeEvent(e)
         self._adjustIndicatorPos()
-        self._updateOverflow()
 
-    def _showOverflowMenu(self):
-        if not self._overflowWidgets:
-            return
+    def _onScrollChanged(self):
+        """滚动条值变化时，更新指示器和所有徽章的位置。
 
-        menu = RoundMenu("", self)
-        for w in self._overflowWidgets:
-            text = w.text() if hasattr(w, "text") else str(w.property("routeKey") or "")
-            action = QAction(text, menu)
-            if hasattr(w, "icon"):
-                try:
-                    action.setIcon(w.icon())
-                except Exception:
-                    pass
-            action.triggered.connect(lambda checked=False, widget=w: widget.click())
-            menu.addAction(action)
-
-        pos = self.moreButton.mapToGlobal(self.moreButton.rect().bottomLeft())
-        menu.exec(pos, aniType=MenuAnimationType.DROP_DOWN)
-
-    def _updateOverflow(self):
-        """Hide trailing LEFT widgets (in scroll area) into overflow menu when width is insufficient."""
-
-        def _scrollWidgets():
-            widgets = []
-            for i in range(self.scrollLayout.count()):
-                it = self.scrollLayout.itemAt(i)
-                w = it.widget() if it else None
-                if w is not None:
-                    widgets.append(w)
-            return widgets
-
-        # restore
-        for w in self._overflowWidgets:
-            if w:
-                w.show()
-        self._overflowWidgets.clear()
-        self.moreButton.hide()
-
-        # allow layout to settle (this determines scrollArea width)
-        self.hBoxLayout.activate()
-
-        widgets = _scrollWidgets()
-        if not widgets:
-            return
-
-        spacing = self.scrollLayout.spacing()
-
-        def _totalWidth(ws):
-            if not ws:
-                return 0
-            return sum(w.width() for w in ws) + spacing * (len(ws) - 1)
-
-        # First pass without moreButton
-        available = self.scrollArea.width()
-        if _totalWidth(widgets) <= available:
-            return
-
-        # Show moreButton, relayout, and recompute available width
-        self.moreButton.show()
-        self.hBoxLayout.activate()
-        available = self.scrollArea.width()
-
-        visible = widgets.copy()
-        while visible and _totalWidth(visible) > available:
-            w = visible.pop()
-            w.hide()
-            self._overflowWidgets.insert(0, w)
-
-        if not self._overflowWidgets:
-            self.moreButton.hide()
-
+        按钮在 scrollWidget 中，滚动时按钮自身的 geometry 不变 (是 viewport 在动)，
+        所以按钮不会触发 Move 事件，InfoBadgeManager 的 eventFilter 捕获不到。
+        这里主动遍历所有按钮，调用 InfoBadgeManager.updateForTarget 重定位徽章。
+        """
+        # 1. 更新指示器位置 (基于 mapTo，会自动包含滚动偏移)
         self._adjustIndicatorPos()
+
+        # 2. 更新所有按钮上的徽章位置
+        for item in self.items.values():
+            InfoBadgeManager.updateForTarget(item)
 
     def _adjustIndicatorPos(self):
         item = self.currentItem()
@@ -515,7 +457,7 @@ class TopNavigationPushButton(NavigationPushButton):
 
     def __init__(
         self,
-        icon: Union[str, QIcon, FluentIconBase],
+        icon,
         text: str,
         isSelectable: bool,
         parent=None,
@@ -527,6 +469,23 @@ class TopNavigationPushButton(NavigationPushButton):
     def _canDrawIndicator(self):
         """Don't draw indicator on button - panel handles it"""
         return False
+
+    def _margins(self):
+        """compact 模式下补偿 icon 位置，使其在按钮中更居中
+
+        父类 paintEvent 的 icon x = 11.5 + pl，为侧边栏左对齐设计。
+        compact 模式（仅 icon）时加 1px 补偿，与 NavigationToolButton 一致。
+        expanded 模式保持 0，icon 左对齐为文字留空间。
+        """
+        if self.isCompacted and not self._isExpanded:
+            return QMargins(1, 0, 0, 0)
+        return QMargins(0, 0, 0, 0)
+
+    def _iconXOffset(self):
+        """expanded 模式（icon+text）下 icon 向右偏移 2px，文字位置保持不变"""
+        if self._isExpanded or not self.isCompacted:
+            return 7
+        return 0
 
     def setCompacted(self, isCompacted: bool):
         """set whether the widget is compacted (global setting)"""
@@ -569,6 +528,104 @@ class TopNavigationPushButton(NavigationPushButton):
             self.setFixedSize(width, 36)
         else:
             self.setFixedSize(40, 36)
+
+
+@InfoBadgeManager.register(InfoBadgePosition.TOP_NAVIGATION_ITEM)
+class TopNavigationItemInfoBadgeManager(InfoBadgeManager):
+    """Info badge manager dedicated to TopNavigationPushButton.
+
+    根据 target 自身的长宽 + 文字宽度动态计算徽章位置：
+    - compact 模式（仅图标）：徽章中心对齐到按钮图标右上角
+    - expanded 模式（图标+文字）：徽章中心对齐到「文字右边缘 + 偏移」，y 贴在按钮顶部
+
+    与按钮文字内容无关，改文字无需调整代码。
+    badge 的 parent 可能与 target 的 parent 不同（target 在 scrollWidget 里，
+    badge 挂在 navigationInterface 上），所以使用 mapTo 做坐标映射。
+    """
+
+    # 与 NavigationPushButton.paintEvent 中保持一致的常量
+    ICON_LEFT = 11.5  # 图标左边缘 x
+    ICON_SIZE = 16  # 图标尺寸
+    ICON_TOP = 7  # 图标顶部 y
+    TEXT_LEFT_OFFSET = 44  # 文本左边缘相对于按钮左边的偏移 (含 icon + padding)
+    BADGE_OFFSET = 10  # 徽章超出文字右边缘的偏移量
+
+    def eventFilter(self, obj, e: QEvent):
+        """target 显示时也触发一次定位，确保首次显示徽章在正确位置"""
+        if obj is self.target and e.type() == QEvent.Show:
+            self.badge.move(self.position())
+        return super().eventFilter(obj, e)
+
+    def position(self):
+        target = self.target
+        badge = self.badge
+
+        # badge 的 parent 可能与 target 的 parent 不同
+        # (TopFluentWindow 中 target 在 scrollWidget 里，badge 挂在 navigationInterface 上)
+        # 所以必须把 target 的局部坐标映射到 badge 的 parent 坐标系
+        parent = badge.parent()
+        if parent is None:
+            return QPoint()
+
+        # 判断按钮是否在滚动区域的可视范围内
+        # 按钮在 scrollWidget 中，滚动出视口时 isVisible() 仍为 True (只是被 viewport 裁剪)，
+        # 需要额外检查按钮映射到 scrollArea viewport 后是否与可视矩形相交
+        # 向上遍历父级定位到 scrollArea (target.parent() = scrollWidget,
+        # scrollWidget.parent() = scrollArea)
+        p = target.parent()
+        sa = None
+        while p is not None:
+            # 用 QAbstractScrollArea 的特征判断
+            if hasattr(p, "horizontalScrollBar") and hasattr(p, "viewport"):
+                sa = p
+                break
+            p = p.parent()
+
+        visible = target.isVisible()
+        if visible and sa is not None:
+            # 按钮映射到 scrollArea viewport 的矩形
+            viewRect = sa.viewport().rect()
+            targetRect = QRectF(
+                target.mapTo(sa.viewport(), QPoint(0, 0)),
+                target.size(),
+            )
+            # 不相交则隐藏徽章
+            if not viewRect.intersects(targetRect.toRect()):
+                visible = False
+
+        self.badge.setVisible(visible)
+
+        # 不可见时不需要更新位置，返回当前即可
+        if not visible:
+            return badge.pos()
+
+        # 取按钮的 _margins()，与 paintEvent 一致
+        m = target._margins() if hasattr(target, "_margins") else QMargins(0, 0, 0, 0)
+        pl = m.left()
+
+        # compact 模式：仅图标，徽章中心对齐图标右上角
+        if getattr(target, "isCompacted", True):
+            iconRight = self.ICON_LEFT + pl + self.ICON_SIZE
+            localPos = QPoint(
+                int(iconRight - badge.width() / 2),
+                int(self.ICON_TOP - badge.height() / 2),
+            )
+            return target.mapTo(parent, localPos)
+
+        # expanded 模式：徽章中心对齐到「文字右边缘 + 偏移」
+        # 文本左边缘 x 坐标 (相对 target)
+        textLeftX = self.TEXT_LEFT_OFFSET + pl
+        # 实际文字宽度（动态计算，与具体文字内容无关）
+        textWidth = QFontMetrics(target.font()).horizontalAdvance(target.text())
+        # 文字右边缘 x 坐标 (相对 target)
+        textRightX = textLeftX + textWidth
+
+        # y 坐标对齐到图标顶部 (与 compact 模式一致)，让徽章贴在按钮右上角
+        localPos = QPoint(
+            int(textRightX + self.BADGE_OFFSET - badge.width() / 2),
+            int(self.ICON_TOP - badge.height() / 2),
+        )
+        return target.mapTo(parent, localPos)
 
 
 TopNavigationBar = TopNavigationPanel

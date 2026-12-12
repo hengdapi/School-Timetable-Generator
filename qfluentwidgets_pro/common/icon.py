@@ -1,4 +1,6 @@
 # coding:utf-8
+from __future__ import annotations
+
 import json
 from enum import Enum
 from typing import Union
@@ -160,7 +162,7 @@ def getIconColor(theme=Theme.AUTO, reverse=False):
     return color
 
 
-# 缓存已经按颜色改写好的 SVG 渲染器：(svg 路径, 改写的属性, 填色的 path 下标) -> QSvgRenderer
+# 缓存已按颜色改写好的 SVG 渲染器，避免列表/按钮每帧重绘时反复读文件与解析 XML
 _svgRendererCache = {}
 
 
@@ -174,12 +176,7 @@ def _svgRendererKey(iconPath: str, indexes, attributes: dict) -> tuple:
 
 
 def getSvgRenderer(iconPath: str, indexes=None, **attributes) -> QSvgRenderer:
-    """拿到图标对应的 QSvgRenderer
-
-    直接调用 writeSvg + QSvgRenderer 每次都要读文件、解析 XML 再改写文本，
-    单次约 0.4ms；列表、按钮这类每帧重绘图标的场景会明显拖慢绘制，所以缓存起来。
-    """
-    # 颜色统一写成 #RRGGBB 字符串：既能作为缓存键，也是 QDomElement 与 SVG 能接受的写法
+    """拿到图标对应的 QSvgRenderer（带缓存）"""
     attributes = {
         name: value.name() if isinstance(value, QColor) else value
         for name, value in attributes.items()
@@ -191,7 +188,6 @@ def getSvgRenderer(iconPath: str, indexes=None, **attributes) -> QSvgRenderer:
         # 颜色组合有限，超过上限直接清空重建即可，不会无限增长
         if len(_svgRendererCache) > 512:
             _svgRendererCache.clear()
-
         data = writeSvg(iconPath, indexes, **attributes).encode() if attributes else iconPath
         renderer = QSvgRenderer(data)
         _svgRendererCache[key] = renderer
@@ -584,6 +580,7 @@ class FluentIcon(FluentIconBase, Enum):
     VIDEO = "Video"
     TRAIN = "Train"
     ADD_TO = "AddTo"
+    SELECT = "Select"
     ACCEPT = "Accept"
     CAMERA = "Camera"
     CANCEL = "Cancel"
@@ -610,6 +607,7 @@ class FluentIcon(FluentIconBase, Enum):
     HISTORY = "History"
     SETTING = "Setting"
     PALETTE = "Palette"
+    EYEDROPPER = "Eyedropper"
     MESSAGE = "Message"
     FIT_PAGE = "FitPage"
     ZOOM_OUT = "ZoomOut"

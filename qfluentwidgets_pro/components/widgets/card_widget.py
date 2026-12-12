@@ -1,9 +1,15 @@
-# coding:utf-8
-from typing import Union
+from __future__ import annotations
 
 from PySide6.QtCore import Property, QPoint, QPropertyAnimation, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
 
 from ...common.animation import BackgroundAnimationWidget, DropShadowAnimation
 from ...common.font import setFont
@@ -252,12 +258,13 @@ class HeaderCardWidget(SimpleCardWidget):
 class CardGroupWidget(QWidget):
     def __init__(
         self,
-        icon: Union[str, FluentIconBase, QIcon],
+        icon: str | FluentIconBase | QIcon,
         title: str,
         content: str,
         parent=None,
     ):
         super().__init__(parent=parent)
+        self._wordWrapExtraHeight = 0  # wordWrap 导致 sizeHint 虚高的高度
         self.vBoxLayout = QVBoxLayout(self)
         self.hBoxLayout = QHBoxLayout()
 
@@ -305,10 +312,84 @@ class CardGroupWidget(QWidget):
     def setContent(self, text: str):
         self.contentLabel.setText(text)
 
+    def setContentWordWrap(self, enable: bool):
+        """设置 contentLabel 是否启用自动换行
+
+        ## wordWrap 虚高问题
+
+        QLabel 开启 wordWrap 后，``sizeHint().height()`` 按最窄宽度计算
+        （即两行高度），但实际在足够宽的容器中通常只显示一行。这个偏大的
+        sizeHint 会导致父布局 ``CardGroupWidget`` 的 sizeHint/minimumSizeHint
+        虚高，在以下场景产生问题：
+
+        1. **卡片间距异常**：多个 group 的虚高累加，QVBoxLayout 按 sizeHint
+           分配空间，导致某些卡片之间出现远大于 spacing 的空隙。
+        2. **QStackedWidget 锁高后撑大**：外层用 ``setFixedHeight`` 锁定页面
+           高度后，多余空间会分发给 sizeHint 偏大的 group，进一步放大间距。
+
+        ## 修复策略
+
+        - 步骤 1-4：调整 sizePolicy 和 stretch，让 contentLabel 拿到足够宽度
+          尽量单行显示，避免过早换行。
+        - 步骤 5：计算 wordWrap 虚高差值 ``_wordWrapExtraHeight``，在重写的
+          ``sizeHint``/``minimumSizeHint`` 中扣除，使布局按真实单行高度分配。
+
+        ## 已知局限
+
+        ``_wordWrapExtraHeight`` 是一次性静态计算的（基于调用时的 QLabel 宽度）。
+        若后续容器宽度变化导致实际换行数改变，差值不会自动更新，可能出现轻微
+        偏差。配合 ``QVBoxLayout.addStretch()`` 可让多余空间被弹簧吸收而非分给
+        group，作为这一局限的兜底方案。
+        """
+        self.contentLabel.setWordWrap(enable)
+        if enable:
+            # 1. contentLabel 水平 Expanding，拿到 textLayout 全部宽度
+            sp = self.contentLabel.sizePolicy()
+            sp.setHorizontalPolicy(QSizePolicy.Expanding)
+            sp.setVerticalPolicy(QSizePolicy.Minimum)
+            self.contentLabel.setSizePolicy(sp)
+            # 2. 移除弹簧，让 textLayout 独占剩余宽度（而非和弹簧平分）
+            for i in range(self.hBoxLayout.count()):
+                item = self.hBoxLayout.itemAt(i)
+                if item.spacerItem():
+                    self.hBoxLayout.takeAt(i)
+                    break
+            # 3. textLayout stretch=1 拿走全部剩余空间，把 widget 顶到最右
+            self.hBoxLayout.setStretchFactor(self.textLayout, 1)
+            # 4. 设 widget 水平 Maximum 防止被拉伸
+            for i in range(self.hBoxLayout.count()):
+                item = self.hBoxLayout.itemAt(i)
+                if item.widget() and item.widget() is not self.iconWidget:
+                    wsp = item.widget().sizePolicy()
+                    wsp.setHorizontalPolicy(QSizePolicy.Maximum)
+                    item.widget().setSizePolicy(wsp)
+            # 4. wordWrap=True 时 sizeHint.height 按最窄宽度（两行）计算，
+            #    实际通常单行。重写 sizeHint/minimumSizeHint 扣除虚高差值，
+            #    不限制 contentLabel 实际高度，避免裁剪。
+            self.contentLabel.setWordWrap(False)
+            single_h = self.contentLabel.sizeHint().height()
+            self.contentLabel.setWordWrap(True)
+            wrap_h = self.contentLabel.sizeHint().height()
+            self._wordWrapExtraHeight = max(0, wrap_h - single_h)
+        else:
+            self._wordWrapExtraHeight = 0
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        if self._wordWrapExtraHeight > 0:
+            hint.setHeight(max(0, hint.height() - self._wordWrapExtraHeight))
+        return hint
+
+    def minimumSizeHint(self):
+        hint = super().minimumSizeHint()
+        if self._wordWrapExtraHeight > 0:
+            hint.setHeight(max(0, hint.height() - self._wordWrapExtraHeight))
+        return hint
+
     def icon(self):
         return self.iconWidget.icon
 
-    def setIcon(self, icon: Union[str, FluentIconBase, QIcon]):
+    def setIcon(self, icon: str | FluentIconBase | QIcon):
         self.iconWidget.setIcon(icon)
 
     def setIconSize(self, size: QSize):
@@ -339,11 +420,12 @@ class GroupHeaderCardWidget(HeaderCardWidget):
 
     def addGroup(
         self,
-        icon: Union[str, FluentIconBase, QIcon],
+        icon: str | FluentIconBase | QIcon,
         title: str,
         content: str,
         widget: QWidget,
         stretch=0,
+        wordWrap=False,
     ) -> CardGroupWidget:
         """add widget to a new group
 
@@ -363,8 +445,12 @@ class GroupHeaderCardWidget(HeaderCardWidget):
 
         stretch: int
             the layout stretch of widget
+
+        wordWrap: bool
+            whether to enable word wrap for contentLabel
         """
         group = CardGroupWidget(icon, title, content, self)
+        group.setContentWordWrap(wordWrap)
         group.addWidget(widget, stretch=stretch)
 
         if self.groupWidgets:
