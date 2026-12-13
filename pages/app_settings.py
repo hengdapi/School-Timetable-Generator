@@ -227,14 +227,6 @@ class AppSettings(QFrame):
 
         # ---- 个性化 ----
         self.personal_group = SettingCardGroup("个性化", self.view)
-        self.temp_colors_card = CustomColorsSettingCard(
-            FluentIcon.EDIT,
-            "临时课表导出配色",
-            "自定义永久调课/暂时调课/代课的导出颜色",
-            cfg.temp_export_colors,
-            [("perm", "永久调课", "#ffc000"), ("temp", "暂时调课", "#fff176"), ("sub", "代课", "#92d050")],
-            parent=self.personal_group,
-        )
         self.legend_colors_card = CustomColorsSettingCard(
             FluentIcon.PALETTE,
             "预览图例配色",
@@ -256,7 +248,6 @@ class AppSettings(QFrame):
         self.theme_card = ThemeSettingCard(self.personal_group)
         self.theme_color_card = ThemeColorSettingCard(self.personal_group)
         self.personal_group.addSettingCards([
-            self.temp_colors_card,
             self.legend_colors_card,
             self.mica_card,
             self.theme_card,

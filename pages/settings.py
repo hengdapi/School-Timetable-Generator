@@ -3,6 +3,7 @@ import json
 import shutil
 
 from core.rules import *
+from pages.app_settings import CustomColorsSettingCard
 from pages.timeline import TimelineEditor
 from pages.ui_widgets import *
 
@@ -971,7 +972,17 @@ class Settings(PagedPage):
         self.text_size.setValue(cfg.text_size.value)
         self.text_size.valueChanged.connect(lambda :self.save_cfg("text_size",self.text_size.value()))
         add_widget(self.text_size,text_style.hBoxLayout)
-        add_widget(text_style,layout)
+        add_widget(text_style,layout,0)
+
+        # 临时课表导出配色（原在“应用设置”页，现归入“表格样式”）
+        self.temp_colors_card=CustomColorsSettingCard(
+            FluentIcon.EDIT,
+            "临时课表导出配色",
+            "自定义永久调课/暂时调课/代课的导出颜色",
+            cfg.temp_export_colors,
+            [("perm", "永久调课", "#ffc000"), ("temp", "暂时调课", "#fff176"), ("sub", "代课", "#92d050")],
+        )
+        add_widget(self.temp_colors_card,layout)
 
         layout.addStretch(1)
         return page
