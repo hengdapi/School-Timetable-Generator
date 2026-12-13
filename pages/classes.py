@@ -163,6 +163,8 @@ def cleanup_references(diff_classes:set,diff_teachers:set,diff_subjects:set):
         rule=dict(rule)
         keep=True
         for arg,value in list(rule.items()):
+            if arg=="fill_text":
+                continue  # 填充文字不是引用，改名/删除时不参与
             if isinstance(value,list):
                 rule[arg]=[item for item in value if item not in diff_all]
             elif isinstance(value,str) and value in diff_all:
@@ -194,6 +196,8 @@ def rename_reference(old_name:str,new_name:str):
     for rule in (cfg.rules.value or []):
         rule=dict(rule)
         for arg,value in list(rule.items()):
+            if arg=="fill_text":
+                continue
             if isinstance(value,list):
                 rule[arg]=[new_name if item==old_name else item for item in value]
             elif isinstance(value,str) and value==old_name:
@@ -420,6 +424,8 @@ def rename_subject(old_name:str,new_name:str):
     for rule in (cfg.rules.value or []):
         rule=dict(rule)
         for arg,value in list(rule.items()):
+            if arg=="fill_text":
+                continue
             if isinstance(value,list):
                 rule[arg]=[new_name if item==old_name else item for item in value]
             elif isinstance(value,str) and value==old_name:

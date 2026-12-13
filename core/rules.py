@@ -5,7 +5,7 @@ class RuleArg:
     def __init__(self,name,arg_type:str):
         """
         :param name: 参数名称
-        :param arg_type: 参数类型（single单选，multi多选，int数字）
+        :param arg_type: 参数类型（single单选，multi多选，int数字，string文字）
         """
         self.name=name
         self.type=arg_type
@@ -103,13 +103,14 @@ class TeacherSetTimeRule(Rule):
 class AvoidTimeRule(Rule):
     type="avoid_time"
     name="不能排"
-    text="{times}|不能排|{subjects}|学科"
-    desc="指定时间不能排指定学科的课程，可用于空出学科教研的时间"
-    args={"times":RuleArg("times","multi"),"subjects":RuleArg("subjects","multi")}
-    def __init__(self,scope:list[str],times: list[str],subjects:list[str]):
+    text="{times}|不能排|{subjects}|学科，教师课表中显示为|{fill_text}"
+    desc="指定时间不能排指定学科的课程，可用于空出学科教研的时间\n填写的文字会显示在相关教师课表的对应位置"
+    args={"times":RuleArg("times","multi"),"subjects":RuleArg("subjects","multi"),"fill_text":RuleArg("填充文字","string")}
+    def __init__(self,scope:list[str],times: list[str],subjects:list[str],fill_text:str=""):
         super().__init__(scope)
         self.times=[Time(string=time_str) for time_str in times]
         self.subjects=[lesson_info.subjects.get(subject_name) for subject_name in subjects]
+        self.fill_text=fill_text or ""
 
     def check_conflict(self,other: Rule):
         if not set(other.scope)&set(self.scope):
@@ -122,13 +123,14 @@ class AvoidTimeRule(Rule):
 class TeacherAvoidTimeRule(Rule):
     type="teacher_avoid_time"
     name="老师不能排"
-    text="{teachers}|老师不能在|{times}|排课"
-    desc="指定老师不能在指定时间排课"
-    args={"teachers":RuleArg("teachers","multi"),"times":RuleArg("times","multi")}
-    def __init__(self,scope:list[str],times: list[str],teachers:list[str]):
+    text="{teachers}|老师不能在|{times}|排课，教师课表中显示为|{fill_text}"
+    desc="指定老师不能在指定时间排课\n填写的文字会显示在该教师课表的对应位置"
+    args={"teachers":RuleArg("teachers","multi"),"times":RuleArg("times","multi"),"fill_text":RuleArg("填充文字","string")}
+    def __init__(self,scope:list[str],times: list[str],teachers:list[str],fill_text:str=""):
         super().__init__(scope)
         self.times=[Time(string=time_str) for time_str in times]
         self.teachers=[lesson_info.teachers.get(teacher_name) for teacher_name in teachers]
+        self.fill_text=fill_text or ""
 
     def check_conflict(self,other: Rule):
         if not set(other.scope)&set(self.scope):
@@ -399,12 +401,18 @@ def validate_rules(rules,class_names:list[str],subject_names:list[str],teacher_n
                 errors.append(f"{title}：引用了不存在的班级“{missing[0]}”")
         for arg_name,arg in rule_class.args.items():
             if arg_name not in rule_data:
+                if arg.type=="string":
+                    continue  # 文字字段可选，兼容未填写该字段的老配置
                 errors.append(f"{title}：缺少参数“{arg_name}”")
                 continue
             value=rule_data[arg_name]
             if arg.type=="int":
                 if not isinstance(value,int) or isinstance(value,bool):
                     errors.append(f"{title}：参数“{arg_name}”应为数字")
+                continue
+            if arg.type=="string":
+                if not isinstance(value,str):
+                    errors.append(f"{title}：参数“{arg_name}”应为文字")
                 continue
             values=value if arg.type=="multi" else [value]
             if not isinstance(values,list):

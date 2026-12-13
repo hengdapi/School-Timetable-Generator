@@ -1,8 +1,8 @@
 import os.path
 
 from PySide6 import QtGui
-from PySide6.QtCore import QRectF,QByteArray,QEvent
-from PySide6.QtGui import QKeySequence,QShortcut
+from PySide6.QtCore import QRectF,QByteArray,QEvent,QPoint,QRect
+from PySide6.QtGui import QKeySequence,QShortcut,QPainterPath,QTransform,QPen,QColor
 
 from core.generate_core import *
 from core.save_core import SaveThread,TempBaseline
@@ -120,7 +120,471 @@ def make_temp_legend(parent=None) -> QWidget:
         layout.addWidget(item)
     return legend
 
+class _BareRoundTabWidget(RoundTabWidget):
+    """只保留页栈；标签栏被 PreviewTabHost 抽到整个 splitter 上方，自身不再绘制外框。"""
+
+    def paintEvent(self, event):
+        pass
+
+
+class PreviewTabHost(QWidget):
+    """把标签栏放到整个 splitter 上方，使每个标签看起来都自带一棵对象树。
+
+    功能上右半部分才是多标签的课表页，左半部分是共用的一棵对象树；
+    但标签栏横跨整个 splitter，且内容区底色与标签选中色一致，视觉上
+    每个标签都像一个"对象树 + 课表"的完整页面。
+    """
+
+    def __init__(self, tab_widget, splitter, parent=None):
+        super().__init__(parent)
+        self.tab_widget = tab_widget
+        self.bar = tab_widget.tabBar  # 同一个 tabBar，信号/槽依旧连着同一个 stack
+        self.splitter = splitter
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self.bar, 0, Qt.AlignTop)
+        layout.addWidget(self.splitter, 1)
+        # 切换/拖动标签、主题热切换时重画整块轮廓（标签项自身不画选中底色）
+        self.bar.currentChanged.connect(lambda *_: self.update())
+        self.bar.tabMoved.connect(lambda *_: self.update())
+        splitter.splitterMoved.connect(lambda *_: self.update())
+        qconfig.themeChangedFinished.connect(self.update)
+
+    def _framePath(self, outline=False):
+        edge = .5 if outline else 0
+        contentRect = QRectF(self.splitter.geometry()).adjusted(edge, edge, -edge, -edge)
+        path = QPainterPath()
+        path.addRoundedRect(contentRect, 8, 8)
+        item = self.bar.currentTab()
+        if item is None or item.isHidden() or self.bar.isHidden():
+            return path
+        position = item.mapTo(self, QPoint())
+        # 与内容框共用同一条基线，合并标签形状和内容框，避免出现接缝
+        baseline = contentRect.top() + .001
+        tabPath = item._selectedPath(outline, bottom=baseline - position.y())
+        tabPath.closeSubpath()
+        tabPath = QTransform.fromTranslate(position.x(), position.y()).map(tabPath)
+        clip = QPainterPath()
+        viewport = self.bar.viewport()
+        viewportRect = QRectF(viewport.rect())
+        viewportRect.moveTopLeft(viewport.mapTo(self, QPoint()))
+        viewportRect.setBottom(baseline)
+        clip.addRect(viewportRect)
+        return path.united(tabPath.intersected(clip))
+
+    def paintEvent(self, event):
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        color = QColor(self.bar.darkSelectedBackgroundColor if isDarkTheme()
+                       else self.bar.lightSelectedBackgroundColor)
+        # 页面底色半透明，让窗口背景透出来
+        color.setAlpha(150)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(color)
+        painter.drawPath(self._framePath())
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(QColor(255, 255, 255, 18) if isDarkTheme() else QColor(0, 0, 0, 15), 1))
+        painter.drawPath(self._framePath(outline=True))
+
+
+class PreviewTab(QWidget):
+    """一个独立的课表预览标签页：自带对象树、课表预览、暂存区与教师课表面板。
+
+    Generate 上的同名属性会委托给当前标签页，原有预览 / 调课逻辑无需逐处改写。
+    """
+
+    def __init__(self,generate:"Generate",interactive:bool=True):
+        super().__init__(generate)
+        self.generate=generate
+        self.interactive=interactive  # 独立预览窗口中的标签页只读，不接主窗口的调课信号
+        # 每个标签页各自维护的预览状态
+        self.preview_mode=None
+        self.preview_object=None
+        self.preview_grade=None
+        self.tree_key:tuple|None=None  # 该标签对应的对象树项标识
+        self.preview_history:list[tuple]=[]
+        self.preview_forward:list[tuple]=[]
+        self._restoring_preview=False
+        self.stored_lesson_cards:list[DraggableLessonCard]=[]
+        self._active_stored_subject=None
+        self._last_details_args=None
+        self.teacher_pane_teachers:dict[QTableWidget,Teacher]={}
+
+        outer=QVBoxLayout(self)
+        outer.setContentsMargins(0,0,0,0)
+        # 对象树由 Generate 统一持有、各标签共用，这里只放课表预览区
+        self.preview_splitter=Splitter(Qt.Horizontal)
+        if self.interactive:
+            self.preview_splitter.splitterMoved.connect(generate.on_splitter_moved)
+        outer.addWidget(self.preview_splitter)
+
+        self.timetable_pane=QWidget()
+        self.timetable_layout=QVBoxLayout(self.timetable_pane)
+        self.timetable_header_layout=QHBoxLayout()
+        self.timetable_layout.addLayout(self.timetable_header_layout)
+        # 前进 / 后退：浏览本标签自己的预览历史（无记录时隐藏）
+        self.back_button=TransparentToolButton()
+        self.back_button.setIcon(FluentIcon.LEFT_ARROW)
+        self.back_button.setToolTip("返回上一个预览")
+        self.back_button.hide()
+        self.back_button.clicked.connect(generate.back_to_previous_timetable)
+        self.timetable_header_layout.addWidget(self.back_button)
+        self.forward_button=TransparentToolButton()
+        self.forward_button.setIcon(FluentIcon.RIGHT_ARROW)
+        self.forward_button.setToolTip("前进到下一个预览")
+        self.forward_button.hide()
+        self.forward_button.clicked.connect(generate.go_to_next_timetable)
+        self.timetable_header_layout.addWidget(self.forward_button)
+        self.timetable_subheader=subheader("班级课程表",generate,self.timetable_header_layout,10)
+        self.timetable_header_layout.addStretch(1)
+        self.timetable_legend=make_legend(self.timetable_pane)
+        self.timetable_legend.hide()
+        self.preview_class_scope=ClassMultiSelectionCombobox(check_all=True)
+        if self.interactive:
+            self.preview_class_scope.checkedTextsChanged.connect(generate.refresh_timetable)
+        self.preview_class_scope.setMaximumWidth(300)
+        self.preview_class_scope.hide()
+        self.timetable_header_layout.addWidget(self.preview_class_scope)
+        self.timetable_header_layout.addWidget(self.timetable_legend)
+        self.timetable_preview=TimeTableWidget(generate)
+        self.timetable_preview.setContextMenuPolicy(Qt.CustomContextMenu)
+        if self.interactive:
+            self.timetable_preview.viewport().installEventFilter(generate)
+            self.timetable_preview.currentItemChanged.connect(generate.on_timetable_preview_clicked)
+            self.timetable_preview.reclicked.connect(generate.on_timetable_preview_reclicked)
+            self.timetable_preview.dropdown.connect(generate.exchange_lessons)
+            self.timetable_preview.dragmove.connect(generate.on_drag_move)
+            self.timetable_preview.drag_started.connect(generate.on_drag_started)
+            self.timetable_preview.stored_lesson_dropped.connect(generate.add_stored_lesson_to_timetable)
+            self.timetable_preview.stored_lesson_dragmove.connect(generate.on_stored_lesson_dragmove)
+            self.timetable_preview.table_dropped_on_empty.connect(generate.move_lesson_to_empty)
+            self.timetable_preview.lesson_storage.connect(generate.store_lesson)
+            self.timetable_preview.itemDoubleClicked.connect(generate.jump_to_class_from_cell)
+        add_widget(self.timetable_preview,self.timetable_layout,0)
+        self.store_lesson_subheader=subheader("课程暂存区",generate,self.timetable_layout,10)
+        self.lesson_storage_pane=LessonStoragePane(generate)
+        self.timetable_layout.addWidget(self.lesson_storage_pane)
+        self.lesson_storage_layout=WaterfallLayout(self.lesson_storage_pane)
+        self.lesson_storage_layout.setColumnWidth(110)
+        if self.interactive:
+            self.lesson_storage_pane.lesson_dropped.connect(generate.on_storage_dropped)
+        self.preview_splitter.addWidget(self.timetable_pane)
+
+        self.teacher_timetable_pane=QWidget()
+        self.teacher_timetable_pane.hide()
+        pane_layout=QVBoxLayout(self.teacher_timetable_pane)
+        pane_layout.setContentsMargins(0,0,0,0)
+        pane_layout.setSpacing(0)
+        self.teacher_scroll=SingleDirectionScrollArea(orient=Qt.Vertical)
+        self.teacher_scroll.setWidgetResizable(True)
+        self.teacher_scroll.setStyleSheet("QScrollArea{background: transparent; border: none;}")
+        teacher_view=QWidget()
+        teacher_view.setStyleSheet("QWidget{background: transparent}")
+        self.teacher_timetable_layout=QVBoxLayout(teacher_view)
+        self.teacher_timetable_layout.setContentsMargins(0,0,0,0)
+        self.teacher_timetable_layout.setSpacing(10)
+        self.teacher_scroll.setWidget(teacher_view)
+        pane_layout.addWidget(self.teacher_scroll)
+        self.teacher_panes:list[tuple]=[]
+        self.teacher_timetable_subheader,self.teacher_timetable_preview=self.teacher_pane_at(0)
+        self.teacher2_timetable_subheader,self.teacher2_timetable_preview=self.teacher_pane_at(1)
+        self.preview_splitter.addWidget(self.teacher_timetable_pane)
+
+        if cfg.preview_splitter_state.value:
+            byte_array=QByteArray.fromBase64(cfg.preview_splitter_state.value.encode())
+            self.preview_splitter.restoreState(byte_array)
+
+    def create_teacher_pane(self)->tuple:
+        """新建一组"教师课表"标题与课表（联合授课时每位老师各一张，按需创建）"""
+        pane_subheader=subheader("教师课程表",self.generate,self.teacher_timetable_layout,0)
+        pane_table=FontTableWidget()
+        pane_table.setFont(QFont("Microsoft YaHei",7))
+        pane_table.horizontalHeader().setFixedHeight(15)
+        pane_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        pane_table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        pane_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        pane_table.verticalHeader().setVisible(False)
+        if self.interactive:
+            pane_table.itemDoubleClicked.connect(self.generate.jump_to_class_from_cell)
+        self.teacher_timetable_layout.addWidget(pane_table)
+        pane_subheader.hide()
+        pane_table.hide()
+        return pane_subheader,pane_table
+
+    def teacher_pane_at(self,index:int)->tuple:
+        """取第 index 组教师课表面板，数量不够时自动新建"""
+        while len(self.teacher_panes)<=index:
+            self.teacher_panes.append(self.create_teacher_pane())
+        return self.teacher_panes[index]
+
+
+class PreviewWindow(QWidget):
+    """独立预览窗口：以 Qt.Tool 挂在主窗口上，始终高于主窗口但不置顶于其他软件，
+    非模态，不会阻塞主窗口的 UI 线程。"""
+
+    def __init__(self,generate:"Generate",title:str):
+        super().__init__(generate)
+        self.setWindowFlags(Qt.Tool)
+        self.setAttribute(Qt.WA_DeleteOnClose,True)
+        self.setWindowTitle(f"{title} - 独立预览")
+        self.generate=generate
+        outer=QVBoxLayout(self)
+        outer.setContentsMargins(0,0,0,0)
+        self.tab=PreviewTab(generate,interactive=False)
+        outer.addWidget(self.tab)
+        self.resize(1000,680)
+
+    def resize_tab(self):
+        """按窗口自身尺寸重新铺开课表，而不是沿用主窗口当前标签页的尺寸"""
+        previous=self.generate._tab_override
+        self.generate._tab_override=self.tab
+        try:
+            self.generate.set_timetables_size()
+        finally:
+            self.generate._tab_override=previous
+
+    def showEvent(self,event):
+        super().showEvent(event)
+        # 首次显示前窗口尚未完成布局，此刻算出的列宽会过窄，布局完成后再算一次
+        QTimer.singleShot(0,self.resize_tab)
+
+    def resizeEvent(self,event):
+        super().resizeEvent(event)
+        # 延迟到本次布局结束，避免在 resizeEvent 里 processEvents 造成重入
+        QTimer.singleShot(0,self.resize_tab)
+
+
 class Generate(QFrame):
+    def current_tab(self)->"PreviewTab":
+        """当前预览标签页；所有预览相关的 self.xxx 都委托到它"""
+        override=getattr(self,"_tab_override",None)
+        if override is not None:
+            return override
+        tab=self.tab_widget.currentWidget()
+        if tab is None:
+            raise RuntimeError("没有可用的课表预览标签页")
+        return tab
+
+    def preview_key(self,item:QTreeWidgetItem|None)->tuple|None:
+        """把对象树项转成稳定的预览标识（班级/教师/学科/总表/年级）"""
+        if item is None:
+            return None
+        parent=item.parent()
+        if item.text(0)=="班级总表":
+            return ("total_classes",)
+        if item.text(0)=="教师总表":
+            return ("total_teachers",)
+        if parent is not None and parent.text(0)=="教师课表":
+            return ("teacher",item.text(0))
+        if parent is not None and parent.text(0)=="学科课表":
+            return ("subject",item.text(0))
+        if parent is not None and parent.data(0,Qt.UserRole)=="班级课表":
+            return ("grade",item.data(0,Qt.UserRole))
+        if parent is not None and parent.parent() is not None and parent.parent().data(0,Qt.UserRole)=="班级课表":
+            return ("class",item.data(0,Qt.UserRole))
+        return None
+
+    def find_preview_item(self,key:tuple|None)->QTreeWidgetItem|None:
+        """在共用对象树中按标识找回对应项"""
+        if not key:
+            return None
+        kind=key[0]
+        if kind=="total_classes":
+            return self.class_total_item
+        if kind=="total_teachers":
+            return self.teacher_total_item
+        if kind in ("teacher","subject"):
+            top=self.teachers_top_item if kind=="teacher" else self.subjects_top_item
+            for i in range(top.childCount()):
+                item=top.child(i)
+                if item.text(0)==key[1]:
+                    return item
+        elif kind=="grade":
+            for grade_item in self.class_items:
+                if grade_item.data(0,Qt.UserRole)==key[1]:
+                    return grade_item
+        elif kind=="class":
+            return self.find_class_item(key[1])[1]
+        return None
+
+    @staticmethod
+    def preview_icon(key:tuple|None):
+        """按预览类型返回标签页图标，与课程信息页各页签保持一致"""
+        kind=key[0] if key else None
+        if kind in ("teacher","total_teachers"):
+            return FluentIcon.PEOPLE
+        if kind=="subject":
+            return FluentIcon.EDUCATION
+        if kind=="grade":
+            return FluentIcon.FLAG
+        if kind in ("class","total_classes"):
+            return FluentIcon.BOOK_SHELF
+        return FluentIcon.CALENDAR
+
+    def new_preview_tab(self,key:tuple|None=None,title:str="预览")->"PreviewTab":
+        """新建一个课表预览标签页（共用左侧对象树）"""
+        tab=PreviewTab(self)
+        tab.tree_key=key
+        index=self.tab_widget.addTab(tab,title,self.preview_icon(key))
+        # 首个标签在窗口首次布局前创建，RoundTabBar 的自定义布局会沿用标签项的
+        # 初始几何（宽 100、y=0），导致标题与新建按钮之间出现空隙；先规范化几何。
+        bar=self.tab_widget.tabBar
+        item=bar.tabItem(index)
+        if item is not None:
+            # 中键点击标签项关闭对应标签页
+            item.installEventFilter(self)
+        if item is not None and not bar.isScrollable():
+            item.setGeometry(QRect(item.geometry().x(),
+                                   bar.itemLayout.contentsMargins().top(),
+                                   item.sizeHint().width(), item.height()))
+        if key is not None:
+            self._preview_tabs[key]=tab
+        self.tab_widget.setCurrentIndex(index)
+        return tab
+
+    def on_tree_selection_changed(self,item:QTreeWidgetItem|None):
+        """左键点对象树项：直接在当前标签页预览"""
+        if item is None or self._syncing_tree:
+            return
+        self.change_timetable()
+
+    def open_preview_in_new_tab(self,item:QTreeWidgetItem):
+        """右键菜单：在新标签页预览该项"""
+        key=self.preview_key(item)
+        if key is None:
+            return
+        self._syncing_tree=True
+        try:
+            self.object_tree.setCurrentItem(item)
+        finally:
+            self._syncing_tree=False
+        self.new_preview_tab(key,item.text(0) or str(key[-1]))
+        self.change_timetable()
+
+    def on_object_tree_context_menu(self,pos):
+        """右键对象树项：可选择在新标签页或独立窗口预览"""
+        item=self.object_tree.itemAt(pos)
+        if item is None or self.preview_key(item) is None:
+            return
+        menu=RoundMenu(parent=self)
+        menu.addAction(Action(FluentIcon.TILES,"在新标签页预览",triggered=lambda:self.open_preview_in_new_tab(item)))
+        menu.addAction(Action(FluentIcon.LINK,"在新窗口预览",triggered=lambda:self.open_preview_in_new_window(item)))
+        menu.exec(self.object_tree.viewport().mapToGlobal(pos))
+
+    def open_preview_in_new_window(self,item:QTreeWidgetItem):
+        """右键菜单：在独立窗口预览该项（非模态，不阻塞主窗口）"""
+        key=self.preview_key(item)
+        if key is None:
+            return
+        window=PreviewWindow(self,item.text(0) or str(key[-1]))
+        window.tab.tree_key=key
+        self._syncing_tree=True
+        try:
+            self.object_tree.setCurrentItem(item)
+        finally:
+            self._syncing_tree=False
+        self._tab_override=window.tab
+        try:
+            self.change_timetable()
+        finally:
+            self._tab_override=None
+        window.show()
+        window.raise_()
+        window.activateWindow()
+
+    def _update_preview_nav_buttons(self):
+        """按当前标签的历史 / 前进栈显示或隐藏按钮"""
+        tab=self.current_tab()
+        tab.back_button.setVisible(bool(tab.preview_history))
+        tab.forward_button.setVisible(bool(tab.preview_forward))
+
+    def back_to_previous_timetable(self):
+        """返回当前标签的上一个预览"""
+        tab=self.current_tab()
+        current=tab.tree_key
+        while tab.preview_history:
+            key=tab.preview_history.pop()
+            item=self.find_preview_item(key)
+            if item is None:
+                continue
+            if current is not None and current!=key:
+                tab.preview_forward.append(current)
+            self._syncing_tree=True
+            try:
+                self.object_tree.setCurrentItem(item)
+            finally:
+                self._syncing_tree=False
+            tab._restoring_preview=True
+            try:
+                self.change_timetable()
+            finally:
+                tab._restoring_preview=False
+            break
+        self._update_preview_nav_buttons()
+
+    def go_to_next_timetable(self):
+        """前进到当前标签的下一个预览"""
+        tab=self.current_tab()
+        current=tab.tree_key
+        while tab.preview_forward:
+            key=tab.preview_forward.pop()
+            item=self.find_preview_item(key)
+            if item is None:
+                continue
+            if current is not None and current!=key:
+                tab.preview_history.append(current)
+            self._syncing_tree=True
+            try:
+                self.object_tree.setCurrentItem(item)
+            finally:
+                self._syncing_tree=False
+            tab._restoring_preview=True
+            try:
+                self.change_timetable()
+            finally:
+                tab._restoring_preview=False
+            break
+        self._update_preview_nav_buttons()
+
+    def close_current_preview_tab(self):
+        """Ctrl+W：关闭当前标签页"""
+        index=self.tab_widget.currentIndex()
+        if index>=0:
+            self.close_preview_tab(index)
+
+    def close_preview_tab(self,index:int):
+        if self.tab_widget.count()<=1:
+            Toast.warning("至少保留一个课表预览标签页","",parent=self,duration=2000)
+            return
+        tab=self.tab_widget.widget(index)
+        if isinstance(tab,PreviewTab) and tab.tree_key is not None:
+            self._preview_tabs.pop(tab.tree_key,None)
+        self.tab_widget.removeTab(index)
+        if tab is not None:
+            tab.deleteLater()
+
+    def on_preview_tab_changed(self,index:int):
+        if index<0:
+            return
+        tab=self.tab_widget.widget(index)
+        if not isinstance(tab,PreviewTab):
+            return
+        # 切换标签时让共用对象树高亮当前标签对应的项
+        if tab.tree_key is not None:
+            item=self.find_preview_item(tab.tree_key)
+            if item is not None and item is not self.object_tree.currentItem():
+                self._syncing_tree=True
+                try:
+                    self.object_tree.setCurrentItem(item)
+                finally:
+                    self._syncing_tree=False
+        try:
+            self.refresh_timetable()
+            self.hide_lesson_details()
+        except Exception as error:
+            logging.debug(f"切换课表预览标签页出错：{error}")
+
     def __init__(self,parent=None):
         super().__init__(parent=parent)
         # 模块加载时主窗口可能还没应用系统主题，这里按当前实际主题再校正一次配色
@@ -130,8 +594,10 @@ class Generate(QFrame):
         self.check_result:dict[Time,bool]={}
         self.failed_reasons:dict[Time,dict[str,set[str]]]={}
         self.conflict_lessons:dict[Time,set[tuple[Class,Time]]]={}
-        self.teacher_pane_teachers:dict[QTableWidget,Teacher]={}  # 右侧教师课程表预览对应的老师
         self.history=TimetableHistory()  # 课表修改历史（撤销/重做）
+        self._preview_tabs:dict[tuple,"PreviewTab"]={}  # 预览标识 -> 标签页
+        self._syncing_tree=False  # 同步对象树选中态时避免重复开标签
+        self._tab_override:PreviewTab|None=None  # 渲染独立预览窗口时临时指定目标标签页
 
         # === 创建内容容器 ===
         view=QWidget()
@@ -272,98 +738,52 @@ class Generate(QFrame):
         self.curr_plan.setFixedHeight(40)
         self.operation_layout.addStretch(1)
 
-        # 课程表预览
+        # 课表预览：左侧共用一棵对象树，右侧多标签页各放一张课表（类似资源管理器）
         self.object_splitter=Splitter(Qt.Horizontal)
         self.object_splitter.splitterMoved.connect(self.on_splitter_moved)
-        add_widget(self.object_splitter,self.layout,0)
 
         self.object_pane=QWidget()
         self.object_layout=QVBoxLayout(self.object_pane)
         self.object_search=SearchLineEdit()
         self.object_search.textChanged.connect(self.filter_object_tree)
         add_widget(self.object_search,self.object_layout)
-
         self.object_tree=TreeWidget(self)
         self.object_tree.setHeaderHidden(True)
-        self.object_tree.currentItemChanged.connect(self.change_timetable)
+        self.object_tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.object_tree.currentItemChanged.connect(self.on_tree_selection_changed)
+        self.object_tree.customContextMenuRequested.connect(self.on_object_tree_context_menu)
+        # 右键只弹菜单，不改变对象树的当前项/选中态
+        self.object_tree.viewport().installEventFilter(self)
         add_widget(self.object_tree,self.object_layout,0)
         self.object_splitter.addWidget(self.object_pane)
         self.show_object_tree()
 
-        self.preview_splitter=Splitter(Qt.Horizontal)
-        self.preview_splitter.splitterMoved.connect(self.on_splitter_moved)
-        add_widget(self.preview_splitter,self.layout,0)
+        self.tab_widget=_BareRoundTabWidget(self)
+        self.tab_widget.setTabsClosable(True)
+        self.tab_widget.setMovable(True)
+        self.tab_widget.tabCloseRequested.connect(self.close_preview_tab)
+        self.tab_widget.currentChanged.connect(self.on_preview_tab_changed)
+        # RoundTabWidget 自带新建标签按钮，无需再放到角标位置
+        self.tab_widget.tabBar.setAddButtonVisible(True)
+        self.tab_widget.tabAddRequested.connect(lambda:self.new_preview_tab())
+        # 标签页快捷键：Ctrl+T 新建、Ctrl+W 关闭（Ctrl+Tab / Ctrl+Shift+Tab 切换由 RoundTabWidget 内置）
+        for sequence,slot in (("Ctrl+T",lambda:self.new_preview_tab()),("Ctrl+W",self.close_current_preview_tab)):
+            shortcut=QShortcut(QKeySequence(sequence),self)
+            shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+            shortcut.activated.connect(slot)
+        self.object_splitter.addWidget(self.tab_widget)
 
-        self.timetable_pane=QWidget()
-        self.timetable_layout=QVBoxLayout(self.timetable_pane)
-        self.timetable_header_layout=QHBoxLayout()
-        self.timetable_layout.addLayout(self.timetable_header_layout)
-        self.timetable_subheader=subheader("班级课程表",self,self.timetable_header_layout,10)
-        self.timetable_header_layout.addStretch(1)
-        self.timetable_legend=make_legend(self.timetable_pane)
-        self.timetable_legend.hide()
-        self.preview_class_scope=ClassMultiSelectionCombobox(check_all=True)
-        self.preview_class_scope.checkedTextsChanged.connect(self.refresh_timetable)
-        self.preview_class_scope.setMaximumWidth(300)
-        self.preview_class_scope.hide()
-        self.timetable_header_layout.addWidget(self.preview_class_scope)
-        self.timetable_header_layout.addWidget(self.timetable_legend)
-        self.timetable_preview=TimeTableWidget(self)
-        self.timetable_preview.setContextMenuPolicy(Qt.CustomContextMenu)
-        # 临时模式下双击课程设置代课（单双周格子是 cellWidget，需要过滤 viewport 的事件）
-        self.timetable_preview.viewport().installEventFilter(self)
-        self.timetable_preview.currentItemChanged.connect(self.on_timetable_preview_clicked)
-        self.timetable_preview.reclicked.connect(self.on_timetable_preview_reclicked)
-        self.timetable_preview.dropdown.connect(self.exchange_lessons)
-        self.timetable_preview.dragmove.connect(self.on_drag_move)
-        self.timetable_preview.drag_started.connect(self.on_drag_started)
-        self.timetable_preview.stored_lesson_dropped.connect(self.add_stored_lesson_to_timetable)
-        self.timetable_preview.stored_lesson_dragmove.connect(self.on_stored_lesson_dragmove)
-        self.timetable_preview.table_dropped_on_empty.connect(self.move_lesson_to_empty)
-        self.timetable_preview.lesson_storage.connect(self.store_lesson)
-        self.timetable_preview.itemDoubleClicked.connect(self.jump_to_class_from_cell)
-        add_widget(self.timetable_preview,self.timetable_layout,0)
-        self.store_lesson_subheader=subheader("课程暂存区",self,self.timetable_layout,10)
-        self.stored_lesson_cards:list[DraggableLessonCard]=[]
-        self._active_stored_subject=None  # 当前选中高亮的暂存课程名
-        self.lesson_storage_pane=LessonStoragePane(self)
-        self.timetable_layout.addWidget(self.lesson_storage_pane)
-        self.lesson_storage_layout=WaterfallLayout(self.lesson_storage_pane)
-        self.lesson_storage_layout.setColumnWidth(110)
-        self.lesson_storage_pane.lesson_dropped.connect(self.on_storage_dropped)
-        self.preview_splitter.addWidget(self.timetable_pane)
+        # 标签栏横跨整个 splitter：tab_widget 实际只装右侧课表页，
+        # 但视觉上每个标签都像一个"对象树 + 课表"的完整页面
+        self.preview_host=PreviewTabHost(self.tab_widget,self.object_splitter,self)
+        add_widget(self.preview_host,self.layout,0)
+        self.new_preview_tab()
 
-        self.teacher_timetable_pane=QWidget()
-        self.teacher_timetable_pane.hide()
-        pane_layout=QVBoxLayout(self.teacher_timetable_pane)
-        pane_layout.setContentsMargins(0,0,0,0)
-        pane_layout.setSpacing(0)
-        # 老师可能有多位（联合授课时要一位一张），课表纵向排列并整体滚动，
-        # 保证每张课表都能按固定行高完整显示，不被挤压
-        self.teacher_scroll=SingleDirectionScrollArea(orient=Qt.Vertical)
-        self.teacher_scroll.setWidgetResizable(True)
-        self.teacher_scroll.setStyleSheet("QScrollArea{background: transparent; border: none;}")
-        teacher_view=QWidget()
-        teacher_view.setStyleSheet("QWidget{background: transparent}")
-        self.teacher_timetable_layout=QVBoxLayout(teacher_view)
-        self.teacher_timetable_layout.setContentsMargins(0,0,0,0)
-        self.teacher_timetable_layout.setSpacing(10)
-        self.teacher_scroll.setWidget(teacher_view)
-        pane_layout.addWidget(self.teacher_scroll)
-
-        # 右侧教师课表预览：(标题, 课表) 列表。联合授课时一位老师一张，不够则按需创建
-        self.teacher_panes:list[tuple]=[]
-        self.teacher_timetable_subheader,self.teacher_timetable_preview=self.teacher_pane_at(0)
-        self.teacher2_timetable_subheader,self.teacher2_timetable_preview=self.teacher_pane_at(1)
-
-        self.preview_splitter.addWidget(self.teacher_timetable_pane)
-        self.object_splitter.addWidget(self.preview_splitter)
+        # splitter 必须在两块窗格都加入、且宿主完成首次布局后再恢复上次比例，
+        # 否则只有 object_pane 时保存的状态无法应用。
         if cfg.object_splitter_state.value:
             byte_array=QByteArray.fromBase64(cfg.object_splitter_state.value.encode())
-            self.object_splitter.restoreState(byte_array)
-        if cfg.preview_splitter_state.value:
-            byte_array=QByteArray.fromBase64(cfg.preview_splitter_state.value.encode())
-            self.preview_splitter.restoreState(byte_array)
+            QTimer.singleShot(0,lambda: self.object_splitter.restoreState(byte_array))
 
         # === 设置滚动区域内容 ===
         main_layout.addWidget(view)
@@ -1393,6 +1813,16 @@ class Generate(QFrame):
         object_item=self.object_tree.currentItem()
         if not object_item:
             return
+        # 每个标签各自记录预览历史，供前进 / 后退按钮使用
+        tab=self.current_tab()
+        key=self.preview_key(object_item)
+        if key is not None:
+            if not tab._restoring_preview and key!=tab.tree_key:
+                if tab.tree_key is not None:
+                    tab.preview_history.append(tab.tree_key)
+                tab.preview_forward.clear()
+            tab.tree_key=key
+        self._update_preview_nav_buttons()
         try:
             self.generate_grade_action.setEnabled(False)
             self.generate_class_action.setEnabled(False)
@@ -1427,7 +1857,7 @@ class Generate(QFrame):
                 self.store_lesson_subheader.hide()
                 self.lesson_storage_pane.hide()
                 self.preview_object=lesson_info.teachers[object_item.text(0)]
-                self.timetable_subheader.setText(f"{self.preview_object.name}老师 课程表")
+                self.timetable_subheader.setText(f"{self.preview_object.name} 课程表")
                 display_teachers_timetable(self.preview_object,self.timetable_preview)
                 self.timetable_legend.hide()
                 self.preview_class_scope.hide()
@@ -1495,6 +1925,11 @@ class Generate(QFrame):
                     self.set_timetables_size()
             else:
                 raise ValueError("未知的课程表类型")
+            # 标签标题与图标跟随当前预览，便于在多个课表间快速切换
+            index=self.tab_widget.indexOf(self.current_tab())
+            if index>=0:
+                self.tab_widget.setTabText(index,self.timetable_subheader.text())
+                self.tab_widget.setTabIcon(index,self.preview_icon(tab.tree_key))
             self.teacher_timetable_pane.hide()
             # 只有班级课表支持右键拖拽调课，教师/学科/总表模式禁用
             self.timetable_preview.setRightDragEnabled(getattr(self,"preview_mode",None)=="class")
@@ -1774,8 +2209,22 @@ class Generate(QFrame):
             show_error(self,error)
 
     def eventFilter(self,obj,event):
-        """临时模式下双击课程表（含单双周的单元格控件）设置代课"""
+        """临时模式下双击课程表（含单双周的单元格控件）设置代课；右键对象树不选中"""
         try:
+            # 中键点击标签项关闭对应标签页
+            if (event.type() in (QEvent.MouseButtonPress,QEvent.MouseButtonRelease)
+                    and event.button()==Qt.MiddleButton):
+                bar=self.tab_widget.tabBar
+                if obj in bar.items:
+                    if event.type()==QEvent.MouseButtonRelease:
+                        self.close_preview_tab(bar.items.index(obj))
+                    return True
+            # 右键按下/抬起默认会让 TreeWidget 切换当前项并触发预览，
+            # 这里直接吞掉，CustomContextMenu 仍由平台单独派发
+            if (obj is self.object_tree.viewport()
+                    and event.type() in (QEvent.MouseButtonPress,QEvent.MouseButtonRelease,QEvent.MouseButtonDblClick)
+                    and event.button()==Qt.RightButton):
+                return True
             if (self.temp_mode and getattr(self,"preview_mode",None)=="class"
                     and event.type()==QEvent.Type.MouseButtonDblClick
                     and obj is self.timetable_preview.viewport()):
@@ -1869,7 +2318,7 @@ class Generate(QFrame):
             self.curr_plan.setText("当前方案：" + plan_name)
             logging.info(f"课程表方案加载成功：{plan_name}")
             Toast.success("课程表方案加载成功", f"成功加载方案：{plan_name}", parent=self, duration=3000)
-            self.show_object_tree()
+            self.show_object_tree()  # 共用对象树同步新方案
             self.refresh_timetable()
             self.hide_lesson_details()
             lesson_info.saved = True
@@ -1892,3 +2341,27 @@ class Generate(QFrame):
                 lesson[0].remove_lesson(lesson[1])
             self.refresh_object_tree()
             return True
+
+
+def _preview_delegate(name:str):
+    """Generate 上的预览相关属性统一委托给当前标签页"""
+    def getter(self):
+        return getattr(self.current_tab(),name)
+    def setter(self,value):
+        setattr(self.current_tab(),name,value)
+    return property(getter,setter)
+
+# 生成页原有逻辑按 self.object_tree / self.preview_mode 等单一实例编写，
+# 这里把它们委托给当前标签页，使多标签结构无需逐处改写既有逻辑。
+for _name in (
+    "back_button","forward_button",
+    "preview_splitter","timetable_pane","timetable_layout","timetable_header_layout",
+    "timetable_subheader","timetable_legend","timetable_preview","preview_class_scope",
+    "store_lesson_subheader","lesson_storage_pane","lesson_storage_layout",
+    "stored_lesson_cards","_active_stored_subject","_last_details_args",
+    "teacher_timetable_pane","teacher_scroll","teacher_timetable_layout","teacher_panes",
+    "teacher_timetable_subheader","teacher2_timetable_subheader",
+    "teacher_timetable_preview","teacher2_timetable_preview","teacher_pane_teachers",
+    "preview_mode","preview_object","preview_grade",
+):
+    setattr(Generate,_name,_preview_delegate(_name))

@@ -663,6 +663,9 @@ def display_teachers_timetable(teacher:Teacher,tablewidget:QTableWidget,show_sep
             if not curr_item:
                 continue
             curr_item.setData(Qt.UserRole,curr_item.text())
+            # 规则填充文字（如“教研”）已在数据帧里写好，保留原样，不再用单双周控件覆盖
+            if teacher_fill_text(teacher,curr_time):
+                continue
             if teacher.timetable[curr_time]:
                 continue
             sin_text=dou_text=""

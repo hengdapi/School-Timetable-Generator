@@ -403,10 +403,51 @@ class Teacher:
 
     @property
     def timetable_dataframe(self)->pd.DataFrame:
-        return teacher_timetable_dataframe(self.timetable)
+        return teacher_timetable_dataframe(self.timetable,self)
 
-def teacher_timetable_dataframe(timetable:dict[Time,list[tuple[Class,Subject]]])->pd.DataFrame:
-    """把"时间 -> 课程列表"的教师课表渲染成数据帧"""
+def teacher_fill_text(teacher:Teacher,time:Time)->str:
+    """规则要求在该教师该时间显示的文字（如“教研”），没有则返回空串"""
+    from core.rules import AvoidTimeRule,TeacherAvoidTimeRule  # 延迟导入，避免与 rules.py 循环导入
+    for rule in lesson_info.rules:
+        text=getattr(rule,"fill_text","")
+        if not text:
+            continue
+        if isinstance(rule,TeacherAvoidTimeRule):
+            if teacher not in rule.teachers:
+                continue
+        elif isinstance(rule,AvoidTimeRule):
+            affected=set()
+            for clas in rule.scope:
+                for subject in rule.subjects:
+                    affected.update(clas.get_teachers(subject))
+            affected.discard(None)
+            if teacher not in affected:
+                continue
+        else:
+            continue
+        for rule_time in rule.times:
+            if rule_time.day==time.day and rule_time.lesson==time.lesson:
+                return text
+    return ""
+
+def subject_fill_text(subject:"Subject",time:Time,class_scope:list|None=None)->str:
+    """规则要求在该学科该时间显示的文字（如“教研”），没有则返回空串"""
+    from core.rules import AvoidTimeRule  # 延迟导入，避免与 rules.py 循环导入
+    for rule in lesson_info.rules:
+        text=getattr(rule,"fill_text","")
+        if not text or not isinstance(rule,AvoidTimeRule):
+            continue
+        if not any(rule_time.day==time.day and rule_time.lesson==time.lesson for rule_time in rule.times):
+            continue
+        # 只统计当前学科课表里勾选的班级，未指定班级时按规则作用范围判断
+        classes=rule.scope if class_scope is None else [clas for clas in rule.scope if clas in class_scope]
+        for clas in classes:
+            if subject in clas.expand_subjects(rule.subjects):
+                return text
+    return ""
+
+def teacher_timetable_dataframe(timetable:dict[Time,list[tuple[Class,Subject]]],teacher:Teacher|None=None)->pd.DataFrame:
+    """把"时间 -> 课程列表"的教师课表渲染成数据帧；传入 teacher 时会叠加规则填充文字"""
     data=copy.deepcopy(table_style())
     for time,lessons in timetable.items():
         for lesson in lessons:
@@ -417,6 +458,18 @@ def teacher_timetable_dataframe(timetable:dict[Time,list[tuple[Class,Subject]]])
                 data.loc[time.to_str(False,True),time.to_str(True,False)]="\n".join(lines)
             else:
                 data.loc[time.to_str(False,True),time.to_str(True,False)]=f"{time.to_str(False,False,True)}{lesson[0]}\n{time.to_str(False,False,True)}{lesson[1]}"
+    if teacher is not None:
+        for day in range(1,6):
+            for lesson in range(1,cfg.day_class_num+1):
+                time=Time(day,lesson)
+                text=teacher_fill_text(teacher,time)
+                if not text:
+                    continue
+                cell=data.loc[time.to_str(False,True),time.to_str(True,False)]
+                if pd.isna(cell) or not str(cell).strip():
+                    data.loc[time.to_str(False,True),time.to_str(True,False)]=text
+                else:
+                    data.loc[time.to_str(False,True),time.to_str(True,False)]=f"{cell}\n{text}"
     return data
 
 class Subject:
@@ -467,6 +520,18 @@ class Subject:
                     data.loc[time.to_str(False,True),time.to_str(True,False)]="\n".join(lines)
                 else:
                     data.loc[time.to_str(False,True),time.to_str(True,False)]=f"{time.to_str(False,False,True)}{clas}\n{time.to_str(False,False,True)}{clas.get_teacher_names(self)}"
+        # 与教师课表一致：叠加规则填充文字（如“教研”），已有内容时另起一行
+        for day in range(1,6):
+            for lesson in range(1,cfg.day_class_num+1):
+                time=Time(day,lesson)
+                text=subject_fill_text(self,time,class_scope)
+                if not text:
+                    continue
+                cell=data.loc[time.to_str(False,True),time.to_str(True,False)]
+                if pd.isna(cell) or not str(cell).strip():
+                    data.loc[time.to_str(False,True),time.to_str(True,False)]=text
+                else:
+                    data.loc[time.to_str(False,True),time.to_str(True,False)]=f"{cell}\n{text}"
         return data
 
 class Class:
@@ -838,6 +903,8 @@ def del_cfg_diff(diff_classes:set,diff_teachers:set,diff_subjects:set)->None:
     for rule in cfg.rules.value:
         flag=True
         for arg,value in rule.items():
+            if arg=="fill_text":
+                continue  # 填充文字不是对班级/教师/学科的引用
             if isinstance(value,list):
                 value=list(set(value)-diff_classes-diff_teachers-diff_subjects)
                 rule[arg]=value

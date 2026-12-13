@@ -118,6 +118,8 @@ class RuleMessageBox(MessageBoxBase):
         self.desc_label=write(f"规则说明：{rule_class.desc}",self,self.viewLayout,0)
         self.desc_label.setFont(QFont("Microsoft YaHei",12))
         name=name.split("|")
+        # 未写进规则名称的参数（如填充文字）仍要提供输入框，但不参与名称显示
+        name+=[f"{{{arg_name}}}" for arg_name in rule_class.args if f"{{{arg_name}}}" not in name]
         string_layout=QGridLayout()
         for i in range(len(name)):
             string=name[i]
@@ -127,7 +129,7 @@ class RuleMessageBox(MessageBoxBase):
                 name_label=BodyLabel()
                 name_label.setFont(fonts.write)
                 name_label.setMaximumWidth(200)
-                name_label.setText(f"请填写{string_name}字段：")
+                name_label.setText(f"请填写{rule_class.args[string_name].name}字段：")
                 string_layout.addWidget(name_label,i,0,alignment=Qt.AlignmentFlag.AlignLeft)
                 if rule_class.args[string_name].type=="multi":
                     input_widget=MultiSelectComboBox()
@@ -137,6 +139,8 @@ class RuleMessageBox(MessageBoxBase):
                 elif rule_class.args[string_name].type=="int":
                     input_widget=SpinBox()
                     input_widget.setRange(1,1000)
+                elif rule_class.args[string_name].type=="string":
+                    input_widget=LineEdit()
                 else:
                     input_widget=LineEdit()
                 items=[]
@@ -160,6 +164,8 @@ class RuleMessageBox(MessageBoxBase):
                             input_widget.setSelectedIndices({items.index(str(item)) for item in getattr(self.curr_rule,string_name)})
                     elif isinstance(input_widget,SpinBox):
                         input_widget.setValue(getattr(self.curr_rule,string_name))
+                    elif isinstance(input_widget,LineEdit):
+                        input_widget.setText(str(getattr(self.curr_rule,string_name) or ""))
                 input_widget.setMaximumWidth(400)
                 string_layout.addWidget(input_widget,i,1)
                 self.string_layouts.append(string_layout)
@@ -195,6 +201,8 @@ class RuleMessageBox(MessageBoxBase):
                 new_rule[string_name]=[item.text for item in input_widget.selectedItems()]
             elif isinstance(input_widget,SpinBox):
                 new_rule[string_name]=input_widget.value()
+            elif isinstance(input_widget,LineEdit):
+                new_rule[string_name]=input_widget.text()
         if not self.scope_combo.checkedItems():
             settings_error(self,"请选择规则生效范围")
             return False

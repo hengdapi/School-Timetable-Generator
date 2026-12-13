@@ -64,7 +64,7 @@ class PlanManagerMsgbox(MessageBoxBase):
         self.buttonLayout.insertWidget(3, self.importButton)
 
         self.exportButton = PushButton("导出方案")
-        self.exportButton.setIcon(FluentIcon.SAVE_AS)
+        self.exportButton.setIcon(FluentIcon.SHARE)
         self.exportButton.setToolTip("把所选方案导出为 JSON 文件，可复制到其他电脑导入")
         self.exportButton.clicked.connect(self.export_plans)
         self.buttonLayout.insertWidget(4, self.exportButton)
